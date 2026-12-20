@@ -61,6 +61,9 @@ WORKER_SECRET_FILE=/run/secrets/worker_secret \
   ./deckhand connect --url wss://control.example/worker --worker-id agy-01 --mode attached
 ```
 
+Adding a worker machine (macOS or Ubuntu), keeping it running, and the gateway side: [`docs/INSTALL-WORKER.md`](docs/INSTALL-WORKER.md).
+End-to-end test against agent-pool's gateway: `.venv/bin/python -m unittest tests.test_gateway_e2e` (finds `../agent-pool`, or set `AGENT_POOL_BRIDGES`).
+
 ---
 
 ## Local AI Agent Setup (`skills/remote-worker/SKILL.md`)

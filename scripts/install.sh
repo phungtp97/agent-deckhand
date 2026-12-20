@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Idempotent installer for agent-deckhand (Ubuntu 24.04, amd64).
+# Idempotent installer for agent-deckhand (Ubuntu 24.04 amd64, or macOS).
+# macOS: no apt step; uses a Flutter already on PATH (brew install --cask flutter) or skips Flutter.
 # Every step checks current state first; a second run performs no changes.
 # Env overrides: FLUTTER_ROOT, FLUTTER_TARBALL (pre-downloaded file), SKIP_APT=1, SKIP_FLUTTER=1
 set -euo pipefail
@@ -16,6 +17,23 @@ if [ ! -d "$FLUTTER_ROOT" ] && [ -d "$LEGACY_FLUTTER_ROOT" ]; then
 fi
 changed=0
 log(){ echo "[install] $*"; }
+OS="$(uname -s)"
+sha256_check(){ if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi; }
+if [ "$OS" = Darwin ]; then
+  SKIP_APT=1  # no apt on macOS; Python 3 and git come with the Xcode command line tools
+  if [ "${SKIP_FLUTTER:-0}" != 1 ]; then
+    SKIP_FLUTTER=1  # the pinned SDK below is the Linux build
+    if command -v flutter >/dev/null 2>&1; then
+      FLUTTER_ROOT="$(cd "$(dirname "$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$(command -v flutter)")")/.." && pwd)"
+      log "macOS: using Flutter at $FLUTTER_ROOT"
+    else
+      log "macOS: Flutter not found; Flutter presets stay off (brew install --cask flutter to enable). Other stacks work."
+    fi
+  fi
+elif ! command -v dpkg-query >/dev/null 2>&1; then
+  log "no apt on this Linux; skipping system packages (install them from scripts/apt-packages.lock yourself)"
+  SKIP_APT=1
+fi
 
 # 1. apt packages (exact versions from VERSIONS.lock; skip if already at that version)
 if [ "${SKIP_APT:-0}" != 1 ]; then
@@ -42,7 +60,7 @@ if [ "${SKIP_FLUTTER:-0}" != 1 ]; then
   if [ "$have" != "$FLUTTER_VERSION" ]; then
     tb="${FLUTTER_TARBALL:-/tmp/flutter_${FLUTTER_VERSION}.tar.xz}"
     [ -f "$tb" ] || { log "downloading $FLUTTER_URL"; curl -fL -o "$tb" "$FLUTTER_URL"; }
-    echo "$FLUTTER_SHA256  $tb" | sha256sum -c -
+    echo "$FLUTTER_SHA256  $tb" | sha256_check
     mkdir -p "$(dirname "$FLUTTER_ROOT")"; rm -rf "$FLUTTER_ROOT"
     tar -xJf "$tb" -C "$(dirname "$FLUTTER_ROOT")"
     changed=1
