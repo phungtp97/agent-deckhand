@@ -32,7 +32,13 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 
-DEFAULT_FLUTTER_BIN = os.path.join(os.environ.get("FLUTTER_ROOT", os.path.expanduser("~/.local/share/flutter-mobile-worker/flutter")), "bin")
+_FLUTTER_HOME = os.path.expanduser("~/.local/share/agent-deckhand/flutter")
+_LEGACY_FLUTTER_HOME = os.path.expanduser("~/.local/share/flutter-mobile-worker/flutter")  # pre-rename installs
+DEFAULT_FLUTTER_BIN = os.path.join(
+    os.environ.get("FLUTTER_ROOT")
+    or (_FLUTTER_HOME if os.path.isdir(_FLUTTER_HOME) or not os.path.isdir(_LEGACY_FLUTTER_HOME) else _LEGACY_FLUTTER_HOME),
+    "bin",
+)
 
 
 def _find_flutter_bin_dir() -> str:

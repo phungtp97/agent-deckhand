@@ -1,1 +1,1 @@
-"""remote-worker package."""
+"""agent-deckhand worker package."""

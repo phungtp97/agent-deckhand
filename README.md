@@ -1,10 +1,10 @@
-# remote-worker
+# agent-deckhand
 
-Standalone, provider-independent Linux execution, compute runner, and 16-tool Flutter Mobile MCP worker. Works across three deployment modes with zero extra LLM cost on the worker:
+Remote worker for coding agents: runs builds, tests and apps on any machine, driven by MCP, Discord or agent-pool. Flutter first (full app runs with screenshots and UI interaction); other stacks run through the same compute presets. No LLM runs on the worker. Three deployment modes:
 
-1. **Mode 1 — Standalone Discord Bot (`./remote-worker discord`)**: outbound-only Discord Gateway v10 bot. Works behind NAT (including Antigravity Remote VMs) and lets you trigger tests from any laptop or phone (`!rw run`, `!rw sdlc`, `!rw status`, `!rw cancel`) with live progress edits and bug-annotated screenshots.
-2. **Mode 2 — Standalone HTTP + Remote MCP (`./remote-worker serve`)**: loopback/Tailscale HTTP REST API and Streamable HTTP MCP server (`POST /mcp`). Connects directly to Claude Code, Cursor, Codex, or Antigravity over Tailscale or SSH tunnel (`ssh -L 8701:127.0.0.1:8701 vm`).
-3. **Mode 3 — Attached to `agent-pool` (`./remote-worker connect`)**: outbound `PROTOCOL v1.1` WebSocket client (`wss://` with HMAC-SHA256 mutual auth + 5000-event replay buffer), letting `agent-pool` own orchestration, Canvas streaming, and cross-repo delegation.
+1. **Mode 1 — Standalone Discord Bot (`./deckhand discord`)**: outbound-only Discord Gateway v10 bot. Works behind NAT (including Antigravity Remote VMs) and lets you trigger tests from any laptop or phone (`!rw run`, `!rw sdlc`, `!rw status`, `!rw cancel`) with live progress edits and bug-annotated screenshots.
+2. **Mode 2 — Standalone HTTP + Remote MCP (`./deckhand serve`)**: loopback/Tailscale HTTP REST API and Streamable HTTP MCP server (`POST /mcp`). Connects directly to Claude Code, Cursor, Codex, or Antigravity over Tailscale or SSH tunnel (`ssh -L 8701:127.0.0.1:8701 vm`).
+3. **Mode 3 — Attached to `agent-pool` (`./deckhand connect`)**: outbound `PROTOCOL v1.1` WebSocket client (`wss://` with HMAC-SHA256 mutual auth + 5000-event replay buffer), letting `agent-pool` own orchestration, Canvas streaming, and cross-repo delegation.
 
 ---
 
@@ -17,7 +17,7 @@ Standalone, provider-independent Linux execution, compute runner, and 16-tool Fl
    ```
 3. **Bootstrap ephemeral SSH Deploy Key:**
    ```sh
-   ./remote-worker bootstrap --worker-id vm-01 --repo-url git@github.com:org/app.git --probe
+   ./deckhand bootstrap --worker-id vm-01 --repo-url git@github.com:org/app.git --probe
    ```
    Outputs **only** `ssh_public_key` + `fingerprint`. Add it as a Deploy Key on your repository.
 4. **Configure `~/.config/remote-worker/worker.env` (`chmod 600`) & start:**
@@ -29,7 +29,7 @@ Standalone, provider-independent Linux execution, compute runner, and 16-tool Fl
    WORKSPACE_ROOT=/workspace
    ```
    ```sh
-   ./remote-worker discord
+   ./deckhand discord
    ```
 5. **Trigger tests from anywhere:** send `!rw run flutter_test org/app feat/login` or `!rw sdlc org/app login-fix` in your Discord channel.
 
@@ -38,10 +38,10 @@ Standalone, provider-independent Linux execution, compute runner, and 16-tool Fl
 ## Mode 2: Standalone HTTP + Remote MCP (4 Steps, VPS / Tailscale / SSH Tunnel)
 
 1. **Install on the VPS / VM:** `bash scripts/install.sh`
-2. **Bootstrap SSH key:** `./remote-worker bootstrap --worker-id vps-01 --repo-url git@gitlab.com:org/app.git --probe`
+2. **Bootstrap SSH key:** `./deckhand bootstrap --worker-id vps-01 --repo-url git@gitlab.com:org/app.git --probe`
 3. **Start the authenticated server (default-deny repo allowlist, loopback/Tailscale bind guard):**
    ```sh
-   ./remote-worker serve --host 127.0.0.1 --port 8701 --generate-token \
+   ./deckhand serve --host 127.0.0.1 --port 8701 --generate-token \
      --allow-repo org/app --workspace-root /workspace
    ```
    *(Token is written to `~/.local/share/remote-worker/serve_token` with `0600` permissions.)*
@@ -58,7 +58,7 @@ Standalone, provider-independent Linux execution, compute runner, and 16-tool Fl
 
 ```sh
 WORKER_SECRET_FILE=/run/secrets/worker_secret \
-  ./remote-worker connect --url wss://control.example/worker --worker-id agy-01 --mode attached
+  ./deckhand connect --url wss://control.example/worker --worker-id agy-01 --mode attached
 ```
 
 ---
@@ -83,7 +83,7 @@ Never place production credentials on a worker.
 
 ## Layout
 
-- `remote-worker`: executable wrapper invoking `.venv/bin/python -m worker.cli`.
+- `deckhand`: executable wrapper invoking `.venv/bin/python -m worker.cli` (`remote-worker` is a symlink kept for existing configs).
 - `worker/cli.py`: unified CLI (`bootstrap`, `connect`, `serve`, `discord`, `run`, `stream`, `doctor`).
 - `worker/executor.py`: shared `RepoAllowlist` (default-deny, URL/slug normalization) + `LocalTaskManager`.
 - `worker/serve.py`: Bearer-authenticated HTTP REST API + 21-tool Streamable HTTP `/mcp` server.

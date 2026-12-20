@@ -1,4 +1,4 @@
-"""Unified CLI entrypoint for remote-worker (bootstrap, connect, serve, discord, run, stream, doctor)."""
+"""Unified CLI entrypoint for agent-deckhand (`./deckhand`; `./remote-worker` is an alias) (bootstrap, connect, serve, discord, run, stream, doctor)."""
 from __future__ import annotations
 
 import argparse
@@ -316,7 +316,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(rep, indent=2))
     else:
-        print(f"remote-worker doctor ({rep['platform']}, Python {rep['python_version']})")
+        print(f"agent-deckhand doctor ({rep['platform']}, Python {rep['python_version']})")
         for k, ok in rep["binaries"].items():
             print(f"  [{'ok' if ok else 'missing'}] bin:{k}")
         for k, ok in rep["python_modules"].items():
@@ -326,7 +326,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="remote-worker", description="Provider-independent remote execution & Flutter MCP worker")
+    ap = argparse.ArgumentParser(prog="deckhand", description="Remote worker for coding agents: builds, tests and apps, driven by MCP, Discord or agent-pool")
     sub = ap.add_subparsers(dest="command", required=True)
 
     p_boot = sub.add_parser("bootstrap", help="Generate ephemeral Ed25519 SSH key & multi-port git config")

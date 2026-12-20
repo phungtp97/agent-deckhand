@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idempotent installer for flutter-mobile-worker (Ubuntu 24.04, amd64).
+# Idempotent installer for agent-deckhand (Ubuntu 24.04, amd64).
 # Every step checks current state first; a second run performs no changes.
 # Env overrides: FLUTTER_ROOT, FLUTTER_TARBALL (pre-downloaded file), SKIP_APT=1, SKIP_FLUTTER=1
 set -euo pipefail
@@ -7,7 +7,13 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FLUTTER_VERSION="3.50.3"
 FLUTTER_SHA256="2e33e549e2dc61593bad95296ca55da2bae072c2d84e9c010d80a982037364ce"
 FLUTTER_URL="https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VERSION}-stable.tar.xz"
-FLUTTER_ROOT="${FLUTTER_ROOT:-$HOME/.local/share/flutter-mobile-worker/flutter}"
+FLUTTER_ROOT="${FLUTTER_ROOT:-$HOME/.local/share/agent-deckhand/flutter}"
+# Move an SDK installed under the pre-rename path instead of downloading it again.
+LEGACY_FLUTTER_ROOT="$HOME/.local/share/flutter-mobile-worker/flutter"
+if [ ! -d "$FLUTTER_ROOT" ] && [ -d "$LEGACY_FLUTTER_ROOT" ]; then
+  mkdir -p "$(dirname "$FLUTTER_ROOT")" && mv "$LEGACY_FLUTTER_ROOT" "$FLUTTER_ROOT"
+  echo "[install] moved Flutter SDK from $LEGACY_FLUTTER_ROOT to $FLUTTER_ROOT"
+fi
 changed=0
 log(){ echo "[install] $*"; }
 
@@ -59,5 +65,5 @@ echo "export FLUTTER_ROOT=$FLUTTER_ROOT" > "$HERE/.env.sh"
 
 # 5. Readiness report (informational: never fails the install)
 log "readiness check:"
-PATH="$FLUTTER_ROOT/bin:$PATH" FLUTTER_ROOT="$FLUTTER_ROOT" "$HERE/remote-worker" doctor \
+PATH="$FLUTTER_ROOT/bin:$PATH" FLUTTER_ROOT="$FLUTTER_ROOT" "$HERE/deckhand" doctor \
   || log "WARN doctor could not run; check the Python venv above"
