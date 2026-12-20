@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hub flow</title>
+<style>
+:root{
+  --bg:#f3eee3; --paper:#f7f3ea; --grid:#e4dccb; --ink:#23211c; --muted:#6f685a; --line:#2a2722; --soft:#d8cfbd;
+  --chip:#fbf8f1; --accent:#2f6fd6; --ok:#2e8b57; --fail:#d6453d; --warn:#c88a12;
+  --c-blue:#a9c8f5; --c-green:#b4dca6; --c-yellow:#f3d27a; --c-pink:#f2a9b9; --c-olive:#d2c27c; --c-purple:#cdbdf2; --c-gray:#d9d3c5;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#191814; --paper:#1f1e19; --grid:#2c2a24; --ink:#ece6d8; --muted:#a39b8a; --line:#0c0b09; --soft:#3a372f; --chip:#262520;
+    --c-blue:#7f9fcf; --c-green:#8db37f; --c-yellow:#cfae58; --c-pink:#c98394; --c-olive:#a99a5c; --c-purple:#a596cc; --c-gray:#6e695d;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#191814; --paper:#1f1e19; --grid:#2c2a24; --ink:#ece6d8; --muted:#a39b8a; --line:#0c0b09; --soft:#3a372f; --chip:#262520;
+  --c-blue:#7f9fcf; --c-green:#8db37f; --c-yellow:#cfae58; --c-pink:#c98394; --c-olive:#a99a5c; --c-purple:#a596cc; --c-gray:#6e695d;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:13.5px/1.55 var(--mono)}
+.layout>*{min-width:0}
+.chips{min-width:0}
+.stage code,.side code,.plan code,.plan,.side{overflow-wrap:anywhere}
+@media (max-width:600px){.row .chips{grid-template-columns:repeat(2,minmax(0,1fr));flex:1 1 100%}.chip b{font-size:12.5px}h1{font-size:22px}}
+main{max-width:1240px;margin:0 auto;padding:20px 16px 48px}
+.crumb{color:var(--muted);font-size:12px}
+h1{font-size:26px;margin:2px 0 2px;letter-spacing:-.5px}
+.sub{color:var(--muted);margin:0 0 14px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.pill{border:1.5px solid var(--line);border-radius:999px;padding:3px 11px;background:var(--chip);color:var(--ink);font:inherit;font-size:12px;cursor:pointer;box-shadow:0 2px 0 var(--line)}
+.pill[aria-pressed="true"]{background:var(--c-green)}
+.pill:disabled{opacity:.4;cursor:default}
+.pill:active{transform:translateY(1px);box-shadow:0 1px 0 var(--line)}
+.spacer{flex:1}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:14px;margin-top:12px}
+@media (max-width:900px){.layout{grid-template-columns:1fr}}
+.stage,.side{background:var(--paper);border:1.5px solid var(--soft);border-radius:14px;padding:12px}
+.chips{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;flex:1}
+.chip{border:1.5px solid var(--soft);border-left:4px solid var(--c-green);border-radius:9px;background:var(--chip);padding:5px 9px;box-shadow:0 2px 0 var(--soft)}
+.chip small{display:block;color:var(--muted);font-size:10.5px;text-transform:uppercase;letter-spacing:.6px}
+.chip b{font-size:14px}
+.chip.bad{border-left-color:var(--fail)} .chip.mid{border-left-color:var(--warn)}
+svg{width:100%;height:auto;display:block}
+.legend{display:flex;flex-wrap:wrap;gap:14px;color:var(--muted);font-size:11.5px;margin-top:4px}
+.legend span::before{content:"";display:inline-block;width:10px;height:10px;border-radius:50%;border:1.5px solid var(--line);margin-right:6px;vertical-align:-1px;background:var(--dot)}
+.steptag{display:inline-block;font-size:10.5px;border:1.5px solid var(--line);border-radius:6px;padding:0 6px;background:var(--c-green);float:right}
+.steptag.PROBLEM{background:var(--c-pink)} .steptag.WAIT{background:var(--c-yellow)} .steptag.FIX{background:var(--c-purple)}
+.side h3{font-size:15px;margin:4px 0 8px}
+.side .body{min-height:9em}
+.side .body b{background:var(--c-yellow);padding:0 3px;border-radius:3px;color:#23211c}
+.side code,.plan code{background:var(--chip);border:1px solid var(--soft);border-radius:4px;padding:0 3px}
+.timeline{display:flex;gap:0;margin-top:12px;overflow-x:auto;padding:4px 2px 2px}
+.tl{flex:1;min-width:62px;text-align:center;font-size:10.5px;color:var(--muted);cursor:pointer;background:none;border:0;font-family:inherit;padding:0}
+.tl i{display:block;width:16px;height:16px;margin:0 auto 4px;border:1.5px solid var(--line);border-radius:50%;background:var(--chip);position:relative}
+.tl.done i{background:var(--c-green)} .tl.cur i{background:var(--c-yellow);box-shadow:0 0 0 3px var(--soft)} .tl.cur{color:var(--ink);font-weight:700}
+h2{font-size:17px;margin:28px 0 8px}
+.plan{background:var(--paper);border:1.5px solid var(--soft);border-radius:14px;padding:14px 16px}
+.plan ol{margin:0;padding-left:20px} .plan li{margin:0 0 10px}
+.tag{display:inline-block;font-size:10.5px;border:1.5px solid var(--line);border-radius:6px;padding:0 6px;margin-left:6px}
+.tag.done{background:var(--c-green)} .tag.now{background:var(--c-blue)} .tag.later{background:var(--c-yellow)}
+/* svg */
+.gl{stroke:var(--grid);stroke-width:1}
+.zone{fill:none;stroke:var(--muted);stroke-width:1.4;stroke-dasharray:6 5}
+.zlabel{fill:var(--muted);font:700 11px var(--mono);letter-spacing:1.5px}
+.cube polygon{stroke:var(--line);stroke-width:1.6;stroke-linejoin:round}
+.cube .t{font:700 14px var(--mono);fill:#23211c}
+.cube.off{opacity:.28}
+.cube.pulse{animation:bob 1.1s ease-in-out infinite}
+@keyframes bob{50%{transform:translateY(-4px)}}
+.cube.hl polygon.top{stroke-width:2.6}
+.ptag rect{fill:var(--chip);stroke:var(--line);stroke-width:1.3}
+.ptag text{font:10.5px var(--mono);fill:var(--ink)}
+.ptag.warn rect{fill:var(--c-pink)} .ptag.warn text{fill:#23211c}
+.edge{fill:none;stroke:var(--muted);stroke-width:1.4;opacity:.55}
+.edge.on{stroke:var(--line);stroke-width:2;opacity:1}
+.edge.fail{stroke:var(--fail);stroke-width:2;stroke-dasharray:5 4;opacity:1}
+:root[data-theme="dark"] .edge.on{stroke:var(--ink)}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]) .edge.on{stroke:var(--ink)}}
+.pkt{stroke:var(--line);stroke-width:1.5}
+@media (prefers-reduced-motion: reduce){.cube.pulse{animation:none}}
+</style>
+</head>
+<body>
+<main>
+  <div class="row"><span class="crumb">agent-deckhand / docs / hub flow</span><span class="spacer"></span>
+    <button class="pill" id="theme" type="button" aria-label="Toggle theme">◐ theme</button></div>
+  <h1>Coordinator hub</h1>
+  <p class="sub">How a Discord request reaches Muse, the workers and back: today's PoC, and the proposed Cloudflare hub.</p>
+
+  <div class="row" id="views"></div>
+  <div class="row" id="scen" style="margin-top:8px"></div>
+
+  <div class="layout">
+    <section class="stage">
+      <div class="row" style="align-items:stretch">
+        <div class="chips" id="chips"></div>
+        <div class="row" style="align-self:flex-start">
+          <button class="pill" id="replay" type="button">↻ Replay</button>
+          <button class="pill" id="play" type="button">▶ Play</button>
+        </div>
+      </div>
+      <svg id="dia" viewBox="40 60 920 470" role="img" aria-label="Isometric flow diagram"></svg>
+      <div class="legend" id="legend"></div>
+      <div class="timeline" id="timeline"></div>
+    </section>
+    <aside class="side">
+      <div><span class="crumb" id="stepno"></span><span class="steptag" id="steptag"></span></div>
+      <h3 id="steptitle"></h3>
+      <div class="body" id="stepbody" aria-live="polite"></div>
+      <div class="row" style="margin-top:12px">
+        <button class="pill" id="prev" type="button">← Back</button><span class="spacer"></span>
+        <button class="pill" id="next" type="button" style="background:var(--c-green)">Next →</button>
+      </div>
+      <p class="crumb" style="margin-top:12px">Keys: ← → to step.</p>
+    </aside>
+  </div>
+
+  <h2>Proposed plan</h2>
+  <div class="plan"><ol>
+    <li><b>Mode 3 verified, macOS install</b><span class="tag done">done 2026-12-20</span><br>
+      Gateway↔worker e2e tests (7/7), <code>install.sh</code> works on macOS, worker install guide.</li>
+    <li><b>Phase 1 · deckhand</b><span class="tag now">next · no agent-pool changes</span><br>
+      <code>tool.call</code> task kind so all 21 tools run over Mode 3; worker capacity in <code>register</code>;
+      <code>deckhand hub-mcp</code> (one MCP front, optional <code>worker_id</code>, async <code>task_id</code>); extend e2e tests.</li>
+    <li><b>Phase 2 · agent-pool</b><span class="tag later">after Codex finishes TailAdmin</span><br>
+      Persist gateway state; pick workers by capability; route <code>delegate_agent</code> to
+      <code>agent-pool start --agent gemini</code> so delegated work is a live agy session on the canvas; Workers / Tasks / Coordinator pages.</li>
+    <li><b>Phase 3 · Cloudflare, Python only</b><br>
+      Hub moves from the Hackintosh to always-on Mac A (launchd); Cloudflare Tunnel replaces Funnel (fixed domain);
+      Pages hosts the web UI: Access (Google) on <code>/ui</code>, Discord OAuth for the Activity, bearer for <code>/mcp</code>;
+      workers upload screenshots and MP4 to R2. Keep <code>muse-discord</code> meanwhile (hybrid).</li>
+    <li><b>Phase 4 · thin Worker</b><span class="tag later">optional</span><br>
+      A few hundred lines of TS: Discord <code>/interactions</code> (instant ack, slash commands) and an inbox for Muse.
+      Muse then needs no Discord token, and no message is lost when its VM recycles or the Macs are off.</li>
+    <li><b>Acceptance</b><br>
+      2048 scenario through the hub with two workers; one turned off; gateway restarted mid-task;
+      a sensitive repo via the Muse token gets 403; <code>delegate_agent</code> runs live at least once.</li>
+  </ol>
+  <p class="crumb" style="margin:10px 0 0">Open: <code>/ask</code> instead of @mention? · small TS Worker or stay hybrid? · measure Mac A downtime first · gateway on Mac A means Mac B can't take remote work while Mac A is off.</p>
+  </div>
+</main>
+
+<script>
+(() => {
+// ---- isometric helpers --------------------------------------------------------------------------
+const TW = 84, TH = 42, OX = 520, OY = 0, H = 30;          // tile width/height, origin, cube height
+const iso = (gx, gy, z = 0) => ({ x: OX + (gx - gy) * TW / 2, y: OY + (gx + gy) * TH / 2 - z });
+const P = pts => pts.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+const PKT = { req:["request","#2a2722"], tool:["tool call","var(--c-blue)"], resp:["reply / progress","var(--c-green)"], art:["artifact","var(--c-yellow)"], fail:["failed","var(--fail)"] };
+
+// ---- content ------------------------------------------------------------------------------------
+// edge refs in steps: "id:type" or "id:type:r" (reverse)
+const VIEWS = {
+  current: {
+    label: "Current (PoC)",
+    zones: [ {x0:4,y0:2.6,x1:6.6,y1:5.4,label:"META CLOUD"}, {x0:9,y0:2.6,x1:11.2,y1:11.4,label:"HACKINTOSH · ON WHEN USED"} ],
+    nodes: {
+      you:{g:[1,12],c:"c-blue",t:"You",s:"Discord app"},
+      discord:{g:[3,10],c:"c-purple",t:"Discord",s:"#remote-workers"},
+      muse:{g:[5.3,4],c:"c-olive",t:"Muse VM",s:"muse-discord · hooks"},
+      funnel:{g:[10,4],c:"c-gray",t:"Funnel",s:"Tailscale · ts.net"},
+      serve:{g:[10,7],c:"c-green",t:"serve",s:"21 MCP tools · UI"},
+      phone:{g:[10,10],c:"c-yellow",t:"Phone",s:"Android · ADB Wi-Fi"},
+      agy:{g:[6.5,12.5],c:"c-gray",t:"agy VM",s:"auto-paused"},
+    },
+    edges: { e1:["you","discord"], e2:["discord","muse"], e4:["muse","funnel"], e5:["funnel","serve"], e6:["serve","phone"] },
+    alwaysOff: ["agy"],
+    chips: ["First reply","Muse wake-up","Tools","Lost messages"],
+    scenarios: {
+      normal: { label:"Normal · 2048 run", steps:[
+        {n:"Mention",tag:"FLOW",title:"You @mention the bot",go:["e1:req"],m:["…","—","ok","no"],
+         b:"You @mention the bot in <code>#remote-workers</code>. Only your user ID is allowed."},
+        {n:"Gateway",tag:"FLOW",title:"monitor.py receives it",go:["e2:req"],m:["…","—","ok","no"],
+         b:"Discord delivers the message to <code>monitor.py</code> inside Muse's VM, which queues it in <code>reply_queue.json</code>. <b>The bot token lives in that VM.</b>"},
+        {n:"Wake",tag:"WAIT",title:"A hook wakes Muse",pulse:["muse"],m:["~1–4 min","~1 min warm / ~4 cold","ok","no"],
+         b:"The <code>mention-watch</code> hook polls every 5 s, then Muse spawns a side-chat worker. <b>This wake-up is most of the latency.</b>"},
+        {n:"Tools",tag:"FLOW",title:"Muse calls /mcp",go:["e2:tool","e4:tool","e5:tool"],m:["~1–4 min","done","ok","no"],
+         b:"Muse calls tools through Tailscale Funnel on the Hackintosh. Heavy tools return a <code>task_id</code> in &lt;1 s, because Muse times out at <b>45 s per call</b>."},
+        {n:"Build",tag:"FLOW",title:"Edit, analyze, build, record",go:["e6:tool"],pulse:["phone"],tags:{serve:"analyze failed ×2 → fixed"},m:["~1–4 min","done","ok","no"],
+         b:"serve edits the repo, runs <code>flutter_analyze</code> (failed twice, Muse fixed it), installs on the phone over ADB in 28–47 s and records a 10-swipe MP4."},
+        {n:"Poll",tag:"FLOW",title:"Muse polls task_status",go:["e5:resp:r","e4:resp:r","e6:art:r"],m:["~1–4 min","done","ok","no"],
+         b:"Muse polls <code>task_status</code> and fetches the results. The 2048 run took <b>~90 tool calls</b>."},
+        {n:"Reply",tag:"FLOW",title:"Answer and video in Discord",go:["e2:art:r","e1:resp:r"],m:["~1–4 min","done","ok","no"],
+         b:"Muse writes <code>reply_outbox.json</code>; monitor.py posts the answer and the MP4."},
+      ]},
+      hackoff: { label:"Hackintosh off", off:["funnel","serve","phone"], steps:[
+        {n:"Mention",tag:"FLOW",title:"Message still reaches Muse",go:["e1:req","e2:req"],m:["…","—","down","no"],
+         b:"muse-discord runs in Meta's cloud, not on a Mac, so your message still arrives."},
+        {n:"Wake",tag:"WAIT",title:"Muse wakes as usual",pulse:["muse"],m:["~1 min","~1 min","down","no"],b:"Same wake-up path as normal."},
+        {n:"Tools",tag:"PROBLEM",title:"Every tool call fails",go:["e4:fail"],tags:{muse:"tools unreachable"},m:["~1 min","done","down","no"],
+         b:"Funnel, serve and the phone all live on the Hackintosh. <b>The dashboard and Activity are down too.</b>"},
+        {n:"Reply",tag:"FLOW",title:"Chat only",go:["e2:resp:r","e1:resp:r"],m:["~1 min","done","down","no"],
+         b:"Muse can still chat and plan, but <b>cannot build, test or start a coding session</b>."},
+      ]},
+      recycle: { label:"Muse VM recycled", steps:[
+        {n:"Mention",tag:"FLOW",title:"You send a message",go:["e1:req"],m:["…","—","ok","—"],b:"15–25 min after the last one, the VM may already be gone."},
+        {n:"Dead",tag:"PROBLEM",title:"monitor.py is dead",go:["e2:fail"],off:["muse"],tags:{muse:"stale pidfile"},m:["…","—","ok","at risk"],
+         b:"The VM was recycled. <b>Nothing receives the message</b> until monitor.py is back."},
+        {n:"Watchdog",tag:"WAIT",title:"Watchdog restarts it",pulse:["muse"],m:["~14 min","~14 min","ok","at risk"],
+         b:"The watchdog hook runs every 10 min and the side-chat lease is 10 min. <b>Observed stall: ~14 min.</b>"},
+        {n:"Resume",tag:"FLOW",title:"Then it runs as normal",go:["e2:req","e4:tool","e5:tool"],m:["~14 min","done","ok","no"],b:"The rest of the flow is unchanged."},
+      ]},
+    },
+  },
+  proposed: {
+    label: "Proposed (target)",
+    zones: [ {x0:5.5,y0:3.4,x1:7.5,y1:12.6,label:"CLOUDFLARE · ALWAYS ON"}, {x0:10.5,y0:2.4,x1:12.5,y1:11.6,label:"MAC A · HUB"}, {x0:15.5,y0:2.9,x1:17.5,y1:12.1,label:"WORKERS · OUTBOUND WSS"} ],
+    nodes: {
+      you:{g:[0,12],c:"c-blue",t:"You",s:"Discord · browser"},
+      discord:{g:[2.5,9.5],c:"c-purple",t:"Discord",s:"/ask · slash cmds"},
+      muse:{g:[2,4],c:"c-olive",t:"Muse VM",s:"MCP client · vault"},
+      worker:{g:[6.5,4.5],c:"c-pink",t:"Worker",s:"/interactions /mcp inbox"},
+      pages:{g:[6.5,8],c:"c-pink",t:"Pages",s:"web UI · Activity"},
+      r2:{g:[6.5,11.5],c:"c-pink",t:"R2",s:"screens · MP4"},
+      tunnel:{g:[11.5,3.5],c:"c-gray",t:"Tunnel",s:"cloudflared"},
+      hub:{g:[11.5,7],c:"c-green",t:"Hub",s:"agent-pool · gateway"},
+      agyA:{g:[11.5,10.5],c:"c-yellow",t:"agy A",s:"canvas on Mac A"},
+      macb:{g:[16.5,4],c:"c-yellow",t:"Mac B",s:"agy · canvas"},
+      hack:{g:[16.5,7.5],c:"c-blue",t:"Hack",s:"Android phone"},
+      vm:{g:[16.5,11],c:"c-gray",t:"agy VM",s:"on demand"},
+    },
+    edges: { p1:["you","discord"], p2:["discord","worker"], p4:["muse","worker"], p5:["worker","tunnel"], p6:["tunnel","hub"],
+             p11:["hub","agyA"], p7:["hub","macb"], p8:["hub","hack"], p9:["macb","r2"], p10:["you","pages"] },
+    chips: ["First reply","Muse wake-up","Tools","Lost messages"],
+    scenarios: {
+      normal: { label:"Normal", steps:[
+        {n:"/ask",tag:"FLOW",title:"You type /ask",go:["p1:req","p2:req"],tags:{worker:"stored in inbox"},m:["…","—","ok","no"],
+         b:"<code>/ask turn the demo into 2048</code>. Discord calls the Worker's <code>/interactions</code> endpoint and the request lands in the <b>inbox</b>."},
+        {n:"Ack",tag:"FIX",title:"Instant acknowledgement",go:["p2:resp:r","p1:resp:r"],m:["< 1 s","—","ok","no"],
+         b:"The Worker answers at once: <b>\"Got it, Muse is picking it up.\"</b> You always know it arrived."},
+        {n:"Wake",tag:"WAIT",title:"Muse polls the inbox",go:["p4:req:r"],pulse:["muse"],m:["< 1 s","~1 min","ok","no"],
+         b:"Muse's hook polls <code>/mcp</code> every 5 s and wakes a side-chat. Muse holds only an MCP token from its vault: <b>no Discord token in its VM</b>."},
+        {n:"Delegate",tag:"FLOW",title:"delegate_agent via the tunnel",go:["p4:tool","p5:tool","p6:tool"],m:["< 1 s","done","ok","no"],
+         b:"Muse calls <code>delegate_agent</code>. The Worker forwards it through the Cloudflare Tunnel to the hub on Mac A."},
+        {n:"Route",tag:"FLOW",title:"Pick a worker by capability",go:["p7:tool"],m:["< 1 s","done","ok","no"],
+         b:"The hub picks the worker that fits (agy, SDKs, phone, free RAM) and sends <code>task.submit</code> over WSS."},
+        {n:"Canvas",tag:"FIX",title:"A live agy session",pulse:["macb"],tags:{macb:"session on canvas"},m:["< 1 s","done","ok","no"],
+         b:"agent-pool starts an <b>agy session that appears on Mac B's canvas</b>: you can watch or step in. Tests run on the worker."},
+        {n:"Upload",tag:"FLOW",title:"MP4 to R2, progress to Discord",go:["p9:art","p6:resp:r","p5:resp:r","p2:resp:r"],m:["< 1 s","done","ok","no"],
+         b:"The worker uploads the MP4 <b>straight to R2</b> with a presigned URL. Progress events flow back and the Worker edits a progress message in Discord."},
+        {n:"Reply",tag:"FLOW",title:"Summary with the R2 link",go:["p4:resp","p2:resp:r","p1:resp:r","p10:art"],m:["< 1 s","done","ok","no"],
+         b:"Muse replies via <code>discord_reply</code>. You watch the video in Discord or the Activity."},
+      ]},
+      maca: { label:"Mac A off", off:["tunnel","hub","agyA"], steps:[
+        {n:"/ask",tag:"FLOW",title:"Request still stored",go:["p1:req","p2:req"],m:["…","—","down","no"],b:"The Worker runs on Cloudflare, so the inbox keeps the request."},
+        {n:"Ack",tag:"FIX",title:"Instant ack",go:["p2:resp:r","p1:resp:r"],m:["< 1 s","—","down","no"],b:"Same as normal."},
+        {n:"Wake",tag:"WAIT",title:"Muse reads it",go:["p4:req:r"],pulse:["muse"],m:["< 1 s","~1 min","down","no"],b:"Muse wakes and reads the request."},
+        {n:"Offline",tag:"PROBLEM",title:"Control plane offline",go:["p4:tool","p5:fail"],tags:{worker:"tunnel down"},m:["< 1 s","done","down","no"],
+         b:"The Worker sees the tunnel is down and answers <b>\"control plane offline\"</b> at once, not after a timeout."},
+        {n:"Mac B",tag:"PROBLEM",title:"Mac B can't take remote work",go:["p7:fail"],m:["< 1 s","done","down","no"],
+         b:"Mac B is on, but <b>the gateway lives on Mac A</b>. You can still use agy directly on Mac B's canvas."},
+        {n:"Reply",tag:"FLOW",title:"Plan, don't run",go:["p4:resp","p2:resp:r","p1:resp:r","p10:req"],m:["< 1 s","done","down","no"],
+         b:"Muse replies it can plan but not run code. The web UI loads from Pages and shows the hub offline; old videos stay in R2."},
+      ]},
+      both: { label:"Both Macs off", off:["tunnel","hub","agyA","macb","hack","vm"], steps:[
+        {n:"/ask",tag:"FLOW",title:"Stored, nothing lost",go:["p1:req","p2:req"],m:["…","—","down","no"],b:"Request stored in the inbox."},
+        {n:"Ack",tag:"FIX",title:"Instant ack",go:["p2:resp:r","p1:resp:r"],m:["< 1 s","—","down","no"],b:"Same as normal."},
+        {n:"Talk",tag:"WAIT",title:"Muse can still talk",go:["p4:req:r"],pulse:["muse"],m:["< 1 s","~1 min","down","no"],b:"Muse answers, plans and discusses."},
+        {n:"No run",tag:"PROBLEM",title:"Nothing can run",go:["p5:fail"],m:["< 1 s","done","down","no"],b:"No coding session, build or test until a Mac is back."},
+        {n:"UI",tag:"FLOW",title:"UI and old videos still load",go:["p10:req"],m:["< 1 s","done","down","no"],b:"Pages and R2 stay up."},
+      ]},
+    },
+  },
+};
+
+// ---- rendering ----------------------------------------------------------------------------------
+const svg = document.getElementById("dia"), NS = "http://www.w3.org/2000/svg";
+const $ = id => document.getElementById(id);
+const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+let view = "current", scen = "normal", step = 0, raf = 0, timer = null;
+
+function el(tag, attrs, parent = svg) { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); parent.appendChild(e); return e; }
+const css = v => v.startsWith("var(") ? v : v;
+
+function drawGrid() {
+  const g = el("g", {});
+  for (let i = -4; i <= 21; i++) {
+    const a = iso(i, -4), b = iso(i, 21); el("line", {x1:a.x,y1:a.y,x2:b.x,y2:b.y,class:"gl"}, g);
+    const c = iso(-4, i), d = iso(21, i); el("line", {x1:c.x,y1:c.y,x2:d.x,y2:d.y,class:"gl"}, g);
+  }
+}
+function drawZone(z) {
+  const pts = [iso(z.x0,z.y0), iso(z.x1,z.y0), iso(z.x1,z.y1), iso(z.x0,z.y1)];
+  el("polygon", {points:P(pts), class:"zone"});
+  const a = iso(z.x0 - 0.8, z.y1 - 0.6);                               // label along the long back-left edge, reading up-right
+  const t = el("text", {x:a.x, y:a.y - 8, class:"zlabel", transform:`rotate(-26.57 ${a.x} ${a.y})`});
+  t.textContent = z.label;
+}
+function nodeAnchor(n) { const c = iso(n.g[0], n.g[1], H / 2); return c; }
+function drawCube(id, n, st) {
+  const s = 0.62, [gx, gy] = n.g;
+  const g = el("g", {class:"cube" + (st.off.has(id) ? " off" : "") + (st.pulse.has(id) && !st.off.has(id) ? " pulse" : "") + (st.hl.has(id) ? " hl" : "")});
+  const fill = `var(--${n.c})`;
+  const tA = iso(gx-s,gy-s,H), tB = iso(gx+s,gy-s,H), tC = iso(gx+s,gy+s,H), tD = iso(gx-s,gy+s,H);
+  const bB = iso(gx+s,gy-s), bC = iso(gx+s,gy+s), bD = iso(gx-s,gy+s);
+  el("polygon", {points:P([tD,tC,bC,bD]), fill, style:"filter:brightness(.86)"}, g);   // front-left face
+  el("polygon", {points:P([tB,tC,bC,bB]), fill, style:"filter:brightness(.74)"}, g);   // front-right face
+  el("polygon", {points:P([tA,tB,tC,tD]), fill, class:"top"}, g);
+  const c = iso(gx, gy, H);
+  const t = el("text", {x:c.x, y:c.y + 5, class:"t", "text-anchor":"middle"}, g); t.textContent = n.t;
+  return g;
+}
+function drawPills(id, n, st) {           // drawn after every cube so no cube hides a label
+  const s = 0.62, [gx, gy] = n.g, c = iso(gx, gy, H), b = iso(gx + s, gy + s);
+  const g = el("g", {class:"cube" + (st.off.has(id) ? " off" : "")});
+  tag(g, b.x, b.y + 16, n.s + (st.off.has(id) ? " · off" : ""), false);
+  if (st.tags[id]) tag(g, c.x, c.y - 50, st.tags[id], true);
+}
+function tag(parent, x, y, text, warn) {
+  const w = text.length * 6.4 + 16;
+  const g = el("g", {class:"ptag" + (warn ? " warn" : "")}, parent);
+  el("rect", {x:x - w/2, y:y - 10, width:w, height:19, rx:9.5}, g);
+  const t = el("text", {x, y:y + 4, "text-anchor":"middle"}, g); t.textContent = (warn ? "⚠ " : "") + text;
+}
+function fitView(V) {                     // frame the nodes and zones, whatever the layout
+  const pts = [];
+  for (const n of Object.values(V.nodes)) {
+    const [x, y] = n.g, half = Math.max(70, n.s.length * 3.4);          // subtitle pills can be wider than the cube
+    const top = iso(x - 0.7, y - 0.7, H + 60), bot = iso(x + 0.7, y + 0.7, -40), mid = iso(x, y);
+    pts.push(top, bot, {x: mid.x - half - 20, y: mid.y}, {x: mid.x + half + 20, y: mid.y});
+  }
+  for (const z of V.zones) {
+    const lab = iso(z.x0 - 0.8, z.y1 - 0.6); const len = z.label.length * 8.2;      // rotated label runs up-right along the gy edge
+    pts.push(iso(z.x0, z.y0, 20), iso(z.x1, z.y1), iso(z.x1, z.y0), iso(z.x0, z.y1), {x: lab.x + len * 0.894, y: lab.y - len * 0.447 - 14});
+  }
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y), pad = 30;
+  const x0 = Math.min(...xs) - pad, y0 = Math.min(...ys) - pad;
+  svg.setAttribute("viewBox", `${x0} ${y0} ${Math.max(...xs) - x0 + pad} ${Math.max(...ys) - y0 + pad}`);
+}
+function edgePath(a, b) {
+  const p = nodeAnchor(a), q = nodeAnchor(b), dx = q.x - p.x, dy = q.y - p.y, L = Math.hypot(dx, dy), r = 58;
+  return {x1:p.x + dx / L * r, y1:p.y + dy / L * r, x2:q.x - dx / L * r, y2:q.y - dy / L * r};
+}
+
+function render() {
+  cancelAnimationFrame(raf); svg.textContent = "";
+  const V = VIEWS[view], S = V.scenarios[scen], st0 = S.steps[step];
+  const go = (st0.go || []).map(s => { const [id, type, r] = s.split(":"); return {id, type, rev: r === "r"}; });
+  const st = {
+    off: new Set([...(V.alwaysOff || []), ...(S.off || []), ...(st0.off || [])]),
+    pulse: new Set(st0.pulse || []), tags: st0.tags || {}, hl: new Set(),
+  };
+  for (const e of go) { const E = V.edges[e.id]; if (E) { st.hl.add(E[0]); st.hl.add(E[1]); } }
+  el("defs", {}).innerHTML = `<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker>`;
+  drawGrid(); V.zones.forEach(drawZone);
+  const live = [];
+  for (const id in V.edges) {
+    const [a, b] = V.edges[id], seg = edgePath(V.nodes[a], V.nodes[b]);
+    const mine = go.filter(e => e.id === id), failed = mine.some(e => e.type === "fail"), on = mine.length > 0;
+    const path = el("path", {d:`M${seg.x1},${seg.y1} L${seg.x2},${seg.y2}`, class:"edge" + (failed ? " fail" : on ? " on" : ""), "marker-end":on && !failed ? "url(#ah)" : "", style:"color:var(--ink)"});
+    if (failed) { const t = el("text", {x:(seg.x1+seg.x2)/2 - 6, y:(seg.y1+seg.y2)/2 + 6, style:"fill:var(--fail);font:700 18px var(--mono)"}); t.textContent = "✕"; }
+    mine.forEach((e, i) => live.push({path, len:path.getTotalLength(), rev:e.rev, type:e.type, phase:i * 0.33}));
+  }
+  // cubes sorted back-to-front for correct overlap
+  const order = Object.entries(V.nodes).sort((p, q) => (p[1].g[0] + p[1].g[1]) - (q[1].g[0] + q[1].g[1]));
+  order.forEach(([id, n]) => drawCube(id, n, st));
+  order.forEach(([id, n]) => drawPills(id, n, st));
+  fitView(V);
+  const dots = live.map(p => { const [, color] = PKT[p.type]; return el("circle", {r:5.5, class:"pkt", fill:color}); });
+  if (!reduce && live.length) {
+    const t0 = performance.now();
+    const tick = now => {
+      live.forEach((p, i) => {
+        let f = (((now - t0) / 1300) + p.phase) % 1; if (p.type === "fail") f = Math.min(f, 0.5);
+        const pt = p.path.getPointAtLength((p.rev ? 1 - f : f) * p.len); dots[i].setAttribute("cx", pt.x); dots[i].setAttribute("cy", pt.y);
+      });
+      raf = requestAnimationFrame(tick);
+    }; raf = requestAnimationFrame(tick);
+  } else live.forEach((p, i) => { const pt = p.path.getPointAtLength(p.len / 2); dots[i].setAttribute("cx", pt.x); dots[i].setAttribute("cy", pt.y); });
+
+  // side panel, chips, timeline
+  $("stepno").textContent = `STEP ${step + 1} / ${S.steps.length}`;
+  $("steptag").textContent = st0.tag; $("steptag").className = "steptag " + st0.tag;
+  $("steptitle").textContent = st0.title; $("stepbody").innerHTML = st0.b;
+  $("prev").disabled = step === 0; $("next").disabled = step === S.steps.length - 1;
+  $("chips").innerHTML = V.chips.map((k, i) => {
+    const v = st0.m[i], bad = /down|at risk|~14|4 min/.test(v), mid = /min/.test(v) && !bad;
+    return `<div class="chip${bad ? " bad" : mid ? " mid" : ""}"><small>${k}</small><b>${v}</b></div>`;
+  }).join("");
+  $("timeline").innerHTML = S.steps.map((s, i) => `<button type="button" class="tl${i < step ? " done" : i === step ? " cur" : ""}" data-i="${i}"><i></i>${s.n}</button>`).join("");
+  $("timeline").querySelectorAll(".tl").forEach(b => b.onclick = () => { stop(); step = +b.dataset.i; render(); });
+}
+
+function controls() {
+  const mk = (box, items, cur, set) => { box.innerHTML = ""; for (const k in items) { const b = document.createElement("button"); b.type = "button"; b.className = "pill"; b.textContent = items[k].label; b.setAttribute("aria-pressed", k === cur); b.onclick = () => { set(k); stop(); step = 0; controls(); render(); }; box.appendChild(b); } };
+  mk($("views"), VIEWS, view, k => { view = k; scen = "normal"; });
+  mk($("scen"), VIEWS[view].scenarios, scen, k => { scen = k; });
+  $("legend").innerHTML = Object.values(PKT).map(([n, c]) => `<span style="--dot:${c}">${n}</span>`).join("");
+}
+function stop() { clearInterval(timer); timer = null; $("play").textContent = "▶ Play"; }
+$("prev").onclick = () => { stop(); if (step > 0) { step--; render(); } };
+$("next").onclick = () => { stop(); if (step < VIEWS[view].scenarios[scen].steps.length - 1) { step++; render(); } };
+$("replay").onclick = () => { stop(); step = 0; render(); };
+$("play").onclick = () => {
+  if (timer) return stop();
+  $("play").textContent = "❚❚ Pause";
+  timer = setInterval(() => { const n = VIEWS[view].scenarios[scen].steps.length; if (step < n - 1) { step++; render(); } else stop(); }, 3400);
+};
+document.addEventListener("keydown", e => { if (e.key === "ArrowRight") $("next").click(); if (e.key === "ArrowLeft") $("prev").click(); });
+$("theme").onclick = () => {
+  const r = document.documentElement, dark = r.dataset.theme ? r.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+  r.dataset.theme = dark ? "light" : "dark"; try { localStorage.setItem("hubflow-theme", r.dataset.theme); } catch (e) {}
+};
+try { const t = localStorage.getItem("hubflow-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+controls(); render();
+})();
+</script>
+</body>
+</html>

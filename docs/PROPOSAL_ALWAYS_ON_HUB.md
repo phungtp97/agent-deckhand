@@ -1,6 +1,6 @@
 # Feature Proposal: Always-On Hub & Low-Latency Discord Ingress
 
-- **Trạng thái:** Draft / Proposed
+- **Trạng thái:** Draft / Proposed. **Cập nhật 2026-12-20:** phần WSS Worker Registry riêng (mục 4.1) được thay bằng gateway của agent-pool; xem [`hub-mcp-brief.md`](hub-mcp-brief.md).
 - **Ngày đề xuất:** 2026-12-20
 - **Phạm vi:** `remote-worker` (độc lập, không phụ thuộc máy cá nhân hay một nhà cung cấp AI cụ thể)
 
