@@ -1,0 +1,5 @@
+{
+  "name": "remote-worker",
+  "version": "0.1.0",
+  "description": "Bootstrap remote-worker, attach 16 Flutter Mobile MCP tools, and enforce non-protected branch + zero-prod-secret guardrails."
+}

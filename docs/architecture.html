@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kiến trúc remote-worker</title>
+<style>
+/* VOICE work — technical architecture review
+   IDEA engineering drawing set: sheet per view, numbered callouts tied to findings
+   PICTURE the functional block diagram, full width under the title
+   COLOUR white ground, near-black ink, signal green for trusted flow, red for risk
+   TYPE system sans + mono for identifiers
+   LAYOUT title + verdict across top, diagram beneath; sections stacked, tables scroll on phone */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0e1114);--ink:light-dark(#111418,#e7eaee);--mute:light-dark(#5b6470,#9aa4b0);--line:light-dark(#e2e6ea,#262c33);--panel:light-dark(#f6f8fa,#151a1f);--ok:light-dark(#00875a,#3ddc97);--warn:light-dark(#b45309,#f5a524);--bad:light-dark(#c0262d,#ff6b6b)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(24px,4vw,48px);padding-left:max(5vw,16px);padding-right:max(5vw,16px);max-width:1280px;margin:0 auto}
+h1{font-size:clamp(30px,4vw,44px);line-height:1.08;letter-spacing:-.02em;margin:0 0 12px}
+h2{font-size:24px;letter-spacing:-.01em;margin:0 0 6px}
+h3{font-size:17px;margin:20px 0 6px}
+p{max-width:72ch;margin:0 0 12px}
+.lead{font-size:18px;color:var(--mute)}
+code{font:13.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--panel);padding:1px 5px;border-radius:4px}
+nav{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:16px;font-size:15px}
+nav a{color:var(--ink);text-decoration:none;border-bottom:1px solid var(--line)}
+nav a:hover{border-color:var(--ink)}
+section{border-top:1px solid var(--line)}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;overflow-x:auto;margin:14px 0}
+.fig pre.mermaid{margin:0;display:flex;justify-content:center;min-width:640px}
+.cap{font-size:14px;color:var(--mute);margin-top:6px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(9em,1fr));gap:12px;margin:18px 0 0}
+.stat{border-left:3px solid var(--line);padding:2px 0 2px 12px}
+.stat b{display:block;font-size:26px;letter-spacing:-.02em;white-space:nowrap}
+.stat span{font-size:14px;color:var(--mute)}
+.stat.bad{border-color:var(--bad)}.stat.ok{border-color:var(--ok)}.stat.warn{border-color:var(--warn)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:20px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14.5px}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--mute)}
+.sev{display:inline-block;font-size:12.5px;font-weight:700;padding:1px 8px;border-radius:99px;white-space:nowrap}
+.s1{background:color-mix(in srgb,var(--bad) 16%,transparent);color:var(--bad)}
+.s2{background:color-mix(in srgb,var(--warn) 18%,transparent);color:var(--warn)}
+.s3{background:color-mix(in srgb,var(--mute) 18%,transparent);color:var(--mute)}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;color:var(--mute)}
+.legend i{display:inline-block;width:22px;height:0;border-top:3px solid;vertical-align:middle;margin-right:6px}
+.loading{color:var(--mute);font-size:14px}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}}
+</style>
+</head>
+<body>
+
+<header class="band">
+  <h1>Kiến trúc remote-worker</h1>
+  <p class="lead">Worker Python chạy build/test Flutter, Android, coding agent và 16 tool Flutter MCP trên VM Linux từ xa, không chạy LLM trên worker. Có ba cách điều khiển (Discord, HTTP/MCP, WebSocket tới <code>agent-pool</code>), cùng đổ về một lớp thực thi chung là <code>LocalTaskManager</code>.</p>
+  <div class="stats">
+    <div class="stat"><b>~10k</b><span>dòng Python (worker, mcp, stream, plugins)</span></div>
+    <div class="stat"><b>3</b><span>chế độ chạy</span></div>
+    <div class="stat"><b>21 + 16</b><span>tool MCP của serve + Flutter MCP</span></div>
+    <div class="stat ok"><b>36/38</b><span>test qua</span></div>
+    <div class="stat bad"><b>4</b><span>vấn đề bảo mật nghiêm trọng</span></div>
+  </div>
+  <nav>
+    <a href="#chuc-nang">1. Sơ đồ chức năng</a>
+    <a href="#data-flow">2. Luồng dữ liệu tổng thể</a>
+    <a href="#mode1">3. Mode 1: Discord</a>
+    <a href="#mode2">4. Mode 2: HTTP/MCP</a>
+    <a href="#mode3">5. Mode 3: agent-pool</a>
+    <a href="#trust">6. Ranh giới tin cậy</a>
+    <a href="#tools">7. Danh mục tool</a>
+    <a href="#danh-gia">8. Đánh giá</a>
+  </nav>
+</header>
+
+<section id="chuc-nang"><div class="band">
+  <h2>1. Sơ đồ chức năng</h2>
+  <p>Gồm bốn lớp: client, entry point (CLI), lớp thực thi chung và các capability. Lớp <code>guards</code> áp dụng xuyên suốt: chặn nhánh được bảo vệ, che secret, kiểm tra <code>.env.dev</code>.</p>
+  <div class="fig"><pre class="mermaid">
+flowchart LR
+  subgraph C["Client"]
+    DU["Discord user<br/>!rw run / sdlc"]
+    LA["Local AI agent<br/>Claude Code / Cursor / Codex"]
+    AP["agent-pool<br/>orchestrator"]
+    BR["Trình duyệt<br/>dashboard / viewer"]
+  end
+  subgraph E["Entry points · worker/cli.py"]
+    DB["discord_bot.py<br/>Gateway v10 outbound"]
+    SV["serve.py<br/>REST + /mcp + UI"]
+    CN["connector.py<br/>WSS PROTOCOL v1.1"]
+    RUN["run / doctor / bootstrap"]
+  end
+  subgraph X["Lớp thực thi · executor.py"]
+    AL["RepoAllowlist<br/>default-deny"]
+    TM["LocalTaskManager<br/>tasks · logs · artifacts"]
+    SC["scheduler.py<br/>one-shot + cron"]
+  end
+  subgraph K["Capabilities"]
+    CP["compute.py<br/>8 preset"]
+    SD["sdlc.py<br/>agent/* branch · push/MR"]
+    RO["repo_ops.py<br/>read/write/patch/git"]
+    DG["delegate.py<br/>agy · codex · claude"]
+    AN["android.py<br/>adb · emulator"]
+    AT["annotate.py<br/>Pillow"]
+    MC["mcp/server.py<br/>16 Flutter tool"]
+    ST["stream/streamer.py<br/>JPEG + lease"]
+  end
+  G[["guards.py · redact · protected branch"]]
+  DU --> DB
+  LA --> SV
+  BR --> SV
+  AP --> CN
+  DB --> TM
+  SV --> TM
+  CN --> TM
+  RUN --> CP
+  TM --> AL
+  TM --> SC
+  TM --> CP & SD & RO & DG & AN & AT & MC
+  CN --> ST
+  MC --> FL["dart mcp-server<br/>Xvfb + Flutter app"]
+  G -.-> CP & SD & RO & DG & TM
+  </pre></div>
+  <p class="cap">Mọi entry point đều đi qua <code>LocalTaskManager</code>, ngoại trừ lệnh <code>run</code> một lần (gọi thẳng <code>compute</code>) và <code>stream</code> (do connector khởi động).</p>
+</div></section>
+
+<section id="data-flow"><div class="band">
+  <h2>2. Luồng dữ liệu tổng thể</h2>
+  <p>Dữ liệu đi vào gồm lệnh, prompt và code của repo. Dữ liệu đi ra gồm log và kết quả (đã che secret), ảnh/video artifact, và commit được push lên git. Code của repo do bên thứ ba kiểm soát nhưng vẫn được thực thi trên worker.</p>
+  <div class="fig"><pre class="mermaid">
+flowchart TB
+  IN1["Lệnh + tham số<br/>preset · repo · branch · prompt"] -->|token / HMAC / user-ID| TM["LocalTaskManager"]
+  GIT[("Git remote<br/>GitHub / GitLab")] -->|clone/pull bằng deploy key| WS[("WORKSPACE_ROOT<br/>repo checkout")]
+  ENV[("worker.env · os.environ<br/>token · secret · bot token")] -->|toàn bộ env| PROC
+  TM -->|resolve repo dir| WS
+  TM -->|spawn| PROC["Tiến trình con<br/>flutter · npm · pytest · cargo · codex/claude"]
+  WS -->|code do repo kiểm soát| PROC
+  PROC -->|stdout/stderr| RED["redact_secrets"]
+  RED --> LOG[("state_dir/logs<br/>task log")]
+  RED --> OUT["Kết quả JSON<br/>Discord card · MCP result · WS event"]
+  PROC -->|PNG/MP4| ART[("state_dir/artifacts")]
+  ART -->|"/artifacts/ · ?t=ticket"| BRW["Dashboard / Discord upload"]
+  PROC -->|commit| WS
+  WS -->|git push agent/* · -o merge_request.create| GIT
+  OUT -->|seq + ring buffer 5000| ORCH["agent-pool / client"]
+  classDef risk stroke:#c0262d,stroke-width:2px;
+  class ENV,PROC risk
+  </pre></div>
+  <div class="legend"><span><i style="border-color:#c0262d"></i>Viền đỏ: nơi secret có thể rò ra (xem mục 6)</span></div>
+</div></section>
+
+<section id="mode1"><div class="band">
+  <h2>3. Mode 1: Discord bot (chạy được sau NAT)</h2>
+  <p>Bot chỉ mở kết nối ra ngoài, không mở cổng nhận. Lệnh đến qua Gateway, kết quả trả về qua REST, và card tiến độ được sửa tại chỗ.</p>
+  <div class="fig"><pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as Discord user
+  participant G as Discord Gateway
+  participant B as discord_bot.py
+  participant T as LocalTaskManager
+  participant P as compute / sdlc
+  participant R as Discord REST
+  B->>G: IDENTIFY (outbound WSS, intent MESSAGE_CONTENT)
+  U->>G: !rw run flutter_test org/app feat/login
+  G-->>B: MESSAGE_CREATE
+  B->>B: is_authorized_message: không phải bot, đúng channel, user ∈ allowlist
+  B->>R: gửi progress card
+  B->>T: run_compute(preset, repo, branch)
+  T->>T: RepoAllowlist.resolve_repo_dir
+  T->>P: subprocess (timeout 5–1800s)
+  loop mỗi bước
+    P-->>T: log line (đã redact)
+    T-->>B: on_progress(snapshot)
+    B->>R: edit_message(card)
+  end
+  P-->>T: exit code, tail, needs_native_validation
+  B->>R: card kết quả + ảnh bug đã annotate
+  </pre></div>
+</div></section>
+
+<section id="mode2"><div class="band">
+  <h2>4. Mode 2: HTTP REST + Streamable MCP</h2>
+  <p>Chỉ cho bind vào 127.0.0.1 hoặc IP Tailscale. Client gửi Bearer token, server so khớp bằng <code>compare_digest</code>. Agent cục bộ là "bộ não", worker chỉ thực thi.</p>
+  <div class="fig"><pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant A as Local AI agent
+  participant S as SSH tunnel / Tailnet
+  participant H as serve.py (ThreadingHTTPServer)
+  participant T as LocalTaskManager
+  participant F as mcp/server.py → dart mcp-server
+  A->>S: POST /mcp tools/call run_compute
+  S->>H: 127.0.0.1:8701
+  H->>H: _authorized(): Bearer / X-API-Key
+  H->>T: start task (thread)
+  H-->>A: {task_id, status: running}
+  A->>H: tools/call task_status(task_id)
+  H-->>A: progress + live_log_tail (redacted)
+  A->>H: tools/call flutter_mcp_call(tap, …)
+  H->>T: _get_mcp()
+  T->>F: JSON-RPC stdio
+  F-->>T: result + screenshot
+  T-->>H: compact_mcp_result
+  H-->>A: result
+  Note over H: UI: /api/* và /artifacts/* nhận ?t= (ticket HMAC 4h hoặc token gốc)
+  </pre></div>
+</div></section>
+
+<section id="mode3"><div class="band">
+  <h2>5. Mode 3: gắn vào agent-pool (PROTOCOL v1.1)</h2>
+  <p>Handshake HMAC hai chiều, secret không đi trên mạng. Các event được đánh số thứ tự và giữ trong ring buffer 5000 phần tử cho tới khi được ack. Khi kết nối lại, worker phát lại các event chưa được ack.</p>
+  <div class="fig"><pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant W as connector.py
+  participant O as agent-pool
+  W->>O: WSS connect (outbound)
+  O->>W: challenge{nonce}
+  W->>O: hello{worker_id, session_id, cnonce, proof=HMAC(secret, nonce|id|session)}
+  O->>W: welcome{resumed, worker_acked_seq, proof=HMAC(secret, "orch"|cnonce)}
+  W->>W: verify proof (compare_digest) · trim buffer ≤ acked_seq · replay phần còn lại
+  W->>O: register{capabilities, mcp_tools, resources, ssh_fingerprint}
+  O->>W: task.submit{sdlc.run / compute.run / mcp.sequence / stream.start}
+  W->>O: task.started (seq n)
+  W->>O: task.progress / log / checkpoint / artifact (seq n+1…)
+  O->>W: ack{seq}
+  W->>O: task.result{succeeded | failed | checkpointed}
+  loop mỗi 2s
+    W->>O: heartbeat{cpu, mem, disk}
+  end
+  </pre></div>
+</div></section>
+
+<section id="trust"><div class="band">
+  <h2>6. Ranh giới tin cậy và điểm rủi ro</h2>
+  <p>README nói "no arbitrary shell execution", nhưng trên thực tế có hai nguồn có thể chạy code tuỳ ý trên VM: <b>người có token</b> và <b>người có quyền push vào một repo trong allowlist</b>. Các số ① đến ④ khớp với bảng đánh giá ở mục 8.</p>
+  <div class="fig"><pre class="mermaid">
+flowchart LR
+  subgraph TRUST["Được xác thực"]
+    TK["Người có token / HMAC secret / Discord user-ID"]
+  end
+  subgraph SEMI["Bán tin cậy"]
+    RC["Người push vào repo trong allowlist"]
+  end
+  subgraph VM["VM worker"]
+    direction TB
+    SEC[("os.environ<br/>WORKER_TOKEN · DISCORD_BOT_TOKEN<br/>WORKER_SECRET")]
+    PR["preset: npm/pytest/cargo/flutter test<br/>chạy script của repo"]
+    AG["delegate_agent<br/>codex --full-auto · claude acceptEdits"]
+    KEY[("SSH deploy key")]
+  end
+  TK -->|"① prompt tuỳ ý"| AG
+  RC -->|"① package.json / build.rs / conftest"| PR
+  SEC -->|"② kế thừa toàn bộ env"| PR
+  SEC -->|"② kế thừa toàn bộ env"| AG
+  AG -->|"③ git push origin main"| KEY
+  KEY --> REM[("Git remote")]
+  PR -.->|"exfil qua mạng"| NET(("Internet"))
+  TK -->|"④ ?t=serve_token trong URL"| LOGS[("history · proxy log · Referer")]
+  classDef bad stroke:#c0262d,stroke-width:2px;
+  class SEC,AG,PR,LOGS bad
+  </pre></div>
+  <div class="cols">
+    <div>
+      <h3>Phần đã làm tốt</h3>
+      <p>Bind guard loopback/Tailscale; <code>compare_digest</code> ở mọi chỗ so token; token 256-bit ghi file 0600; HMAC hai chiều có tách mục đích; allowlist mặc định từ chối kèm <code>realpath</code> + <code>commonpath</code>; không dùng <code>shell=True</code>; tên nhánh SDLC được làm sạch trước khi push.</p>
+    </div>
+    <div>
+      <h3>Cách sửa ngắn gọn</h3>
+      <p>Lọc env cho tiến trình con theo allowlist (<code>PATH</code>, <code>HOME</code>, <code>ANDROID_*</code>, <code>FLUTTER_*</code> và các biến từ <code>.env.dev</code>). Bật branch protection phía server hoặc dùng deploy key chỉ đọc cho bước delegate. Chỉ nhận ticket qua <code>?t=</code>, không nhận token gốc. Viết lại README cho đúng mô hình tin cậy.</p>
+    </div>
+  </div>
+</div></section>
+
+<section id="tools"><div class="band">
+  <h2>7. Danh mục tool và preset</h2>
+  <div class="cols">
+    <div class="scroll"><table>
+      <thead><tr><th>Nhóm</th><th>serve.py /mcp (21 tool)</th></tr></thead>
+      <tbody>
+        <tr><td>Worker</td><td><code>worker_health</code> <code>task_status</code> <code>dashboard_view</code></td></tr>
+        <tr><td>Thực thi</td><td><code>run_compute</code> <code>run_sdlc</code> <code>annotate_bug</code> <code>delegate_agent</code></td></tr>
+        <tr><td>Flutter MCP</td><td><code>flutter_mcp_tools</code> <code>flutter_mcp_call</code></td></tr>
+        <tr><td>Android</td><td><code>android_devices</code> <code>android_boot</code> <code>android_launch_flutter</code> <code>android_ui_tree</code> <code>android_interact</code> <code>android_screenshot</code> <code>android_screenrecord</code></td></tr>
+        <tr><td>Repo</td><td><code>repo_list</code> <code>repo_read</code> <code>repo_write</code> <code>repo_patch</code> <code>repo_git</code> (status/diff/log/checkout/commit)</td></tr>
+      </tbody>
+    </table></div>
+    <div class="scroll"><table>
+      <thead><tr><th>Nhóm</th><th>mcp/server.py (16 tool)</th></tr></thead>
+      <tbody>
+        <tr><td>Vòng đời</td><td><code>launch_app</code> <code>stop_app</code> <code>hot_reload</code> <code>hot_restart</code> <code>set_device_profile</code></td></tr>
+        <tr><td>Kiểm tra</td><td><code>get_widget_tree</code> <code>get_semantics_tree</code> <code>find_element</code> <code>get_logs</code> <code>get_exceptions</code></td></tr>
+        <tr><td>Tương tác</td><td><code>tap</code> <code>enter_text</code> <code>scroll</code> <code>swipe</code></td></tr>
+        <tr><td>Kết quả</td><td><code>capture_screenshot</code> <code>run_integration_test</code></td></tr>
+      </tbody>
+    </table>
+    <h3>8 compute preset</h3>
+    <p><code>flutter_test</code> <code>flutter_analyze</code> <code>flutter_build_linux</code> <code>flutter_integration_linux</code> <code>cargo_test</code> <code>cargo_clippy</code> <code>pytest</code> <code>npm_test</code></p>
+    </div>
+  </div>
+</div></section>
+
+<section id="danh-gia"><div class="band">
+  <h2>8. Đánh giá</h2>
+  <p>Phần lõi bảo mật được thiết kế cẩn thận, nhưng mô hình tin cậy thực tế rộng hơn những gì README mô tả. Repo cũng chưa sẵn sàng cho người khác dùng: chưa có commit nào, có test hỏng, Dockerfile chưa chạy được.</p>
+  <div class="scroll"><table>
+    <thead><tr><th>#</th><th>Mức</th><th>Vấn đề</th><th>Vị trí</th></tr></thead>
+    <tbody>
+      <tr><td>①</td><td><span class="sev s1">Nghiêm trọng</span></td><td>Preset chạy script do repo tự định nghĩa, <code>delegate_agent</code> chạy prompt tuỳ ý ở chế độ full-auto, nên thực chất là thực thi code tuỳ ý</td><td><code>compute.py:12</code>, <code>delegate.py:40</code></td></tr>
+      <tr><td>②</td><td><span class="sev s1">Nghiêm trọng</span></td><td>Tiến trình con kế thừa toàn bộ <code>os.environ</code> (token, secret)</td><td><code>compute.py:50</code>, <code>android.py:71</code></td></tr>
+      <tr><td>③</td><td><span class="sev s1">Nghiêm trọng</span></td><td>Coding agent có thể tự push lên <code>main</code> bằng deploy key, vượt qua guard nhánh của worker</td><td><code>delegate.py</code>, <code>bootstrap.py</code></td></tr>
+      <tr><td>④</td><td><span class="sev s1">Nghiêm trọng</span></td><td><code>serve_token</code> gốc được nhận qua query <code>?t=</code> (<b>đã sửa</b>: <code>?t=</code> chỉ còn nhận UI ticket)</td><td><code>serve.py:1035</code></td></tr>
+      <tr><td>5</td><td><span class="sev s2">Trung bình</span></td><td><code>_read_json</code> không giới hạn kích thước body</td><td><code>serve.py:1019</code></td></tr>
+      <tr><td>6</td><td><span class="sev s2">Trung bình</span></td><td><code>explicit_dir</code> trỏ được tới bất kỳ đâu khi không đặt <code>workspace_root</code></td><td><code>executor.py:196</code></td></tr>
+      <tr><td>7</td><td><span class="sev s2">Trung bình</span></td><td>Không kiểm tra tên nhánh bằng <code>check-ref-format</code>, tên bắt đầu bằng <code>-</code> bị git coi là tuỳ chọn</td><td><code>repo_ops.py:87</code></td></tr>
+      <tr><td>8</td><td><span class="sev s3">Chất lượng</span></td><td>2 test import module <code>orchestrator</code> không có trong repo (<b>đã sửa</b>: chuyển sang bỏ qua kèm lý do)</td><td><code>tests/test_worker_e2e.py</code>, <code>test_replay.py</code></td></tr>
+      <tr><td>9</td><td><span class="sev s3">Chất lượng</span></td><td>Dockerfile không cài Flutter, chạy bằng root, entrypoint gọi <code>worker.connector</code></td><td><code>Dockerfile</code></td></tr>
+      <tr><td>10</td><td><span class="sev s3">Chất lượng</span></td><td>File quá lớn: <code>serve.py</code> 1784 dòng, <code>adapter.py</code> 1029 dòng</td><td>—</td></tr>
+      <tr><td>11</td><td><span class="sev s3">Chất lượng</span></td><td>Chưa có commit nào, <code>.DS_Store</code>, tên cũ <code>flutter-mobile-worker</code>, README ghi sai số tool, chưa có CI hay lint</td><td>—</td></tr>
+    </tbody>
+  </table></div>
+  <p class="cap">Đánh giá ngày 20/12/2026, dựa trên mã nguồn hiện có. Kết quả test: 38 test chạy, 36 qua, 2 lỗi import.</p>
+</div></section>
+
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs';
+  const root = document.documentElement.dataset.theme;
+  const dark = root ? root === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+  mermaid.initialize({ startOnLoad: false, theme: dark ? 'dark' : 'neutral', securityLevel: 'strict',
+    flowchart: { curve: 'basis', htmlLabels: true }, sequence: { mirrorActors: false, wrap: true } });
+  try { await mermaid.run({ querySelector: 'pre.mermaid' }); }
+  catch (e) { document.querySelectorAll('pre.mermaid').forEach(p => { if (!p.querySelector('svg')) p.insertAdjacentHTML('beforebegin', '<p class="loading">Không render được sơ đồ (cần mạng để tải Mermaid).</p>'); }); console.error(e); }
+</script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.dart_tool/
+build/
+.env
+.env.*
+!.env.example
+results/stream_*
+artifacts/
+*.session.json
+.DS_Store
+results/
+.env.sh

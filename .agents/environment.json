@@ -1,0 +1,10 @@
+{
+  "name": "remote-worker",
+  "setup": "bash scripts/install.sh && python3 -m worker.bootstrap --worker-id \"${WORKER_ID:-agy-devbox}\" --state-dir \"${STATE_DIR:-$HOME/.local/share/remote-worker}\"",
+  "terminals": [
+    {
+      "name": "remote-worker-mcp",
+      "command": "python3 mcp/server.py"
+    }
+  ]
+}

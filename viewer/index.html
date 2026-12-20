@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>remote-worker · Live Device Viewer</title>
+  <style>
+    :root {
+      --bg: #0f1116; --card: #181b22; --border: #2a2f3a; --text: #e6e9ef; --muted: #98a2b3;
+      --blue: #3b82f6; --green: #22c55e; --amber: #f59e0b; --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif; background: var(--bg); color: var(--text); }
+    .layout { display: flex; flex-direction: column; min-height: 100vh; padding: 12px; gap: 14px; }
+    .stage { position: relative; flex: 1; display: flex; align-items: center; justify-content: center; min-width: 0; }
+    canvas { background: #000; border: 1px solid var(--border); border-radius: 10px; touch-action: none; max-height: 86vh; max-width: 100%; }
+    canvas.interactive { cursor: crosshair; border-color: var(--amber); }
+
+    /* Mobile Translucent HUD Overlay (< 768px) */
+    .mob-hud {
+      position: absolute; left: 12px; right: 12px; bottom: 12px;
+      background: rgba(24, 27, 34, 0.72); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+      border: 1px solid rgba(59, 130, 246, 0.45); border-radius: 10px; padding: 10px 12px;
+      display: flex; flex-direction: column; gap: 6px; transition: opacity 0.18s ease;
+    }
+    .mob-hud.hidden-hud { opacity: 0; pointer-events: none; }
+    .hud-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .bar-track { height: 5px; border-radius: 99px; background: rgba(255,255,255,0.14); overflow: hidden; }
+    .bar-fill { height: 100%; background: var(--blue); width: 0%; transition: width 0.2s ease; }
+
+    /* Desktop Right Sideview (>= 768px) */
+    .sideview { display: none; }
+    @media (min-width: 768px) {
+      .layout { flex-direction: row; padding: 16px; }
+      .mob-hud { display: none; }
+      .sideview {
+        display: flex; flex-direction: column; gap: 10px; width: 340px; flex-shrink: 0;
+        background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+      }
+    }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); }
+    .badge.ok { color: var(--green); border-color: rgba(34,197,94,0.4); background: rgba(34,197,94,0.12); }
+    .badge.warn { color: var(--amber); border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.12); }
+    .badge.err { color: var(--red); border-color: rgba(239,68,68,0.4); background: rgba(239,68,68,0.12); }
+    .card { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+    .btn {
+      padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--card); color: var(--text); font-weight: 600; font-size: 12px; cursor: pointer;
+    }
+    .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+    .btn.warn { background: rgba(245,158,11,0.15); border-color: var(--amber); color: var(--amber); }
+    pre { margin: 0; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11px; color: var(--muted); white-space: pre-wrap; }
+    .ended-banner {
+      position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+      background: rgba(15, 17, 22, 0.85); border-radius: 10px; text-align: center; padding: 20px;
+    }
+    .ended-banner.show { display: flex; }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <div class="stage" id="stage">
+      <canvas id="c" width="480" height="960"></canvas>
+
+      <!-- Mobile Translucent HUD Overlay (<768px) -->
+      <div class="mob-hud" id="mob-hud">
+        <div class="hud-row">
+          <strong id="mob-step">Đang kết nối…</strong>
+          <span class="badge ok" id="mob-fps">0 FPS</span>
+        </div>
+        <div class="bar-track"><div class="bar-fill" id="mob-bar"></div></div>
+        <div class="hud-row" style="font-size:11px;color:var(--muted)">
+          <span id="mob-lease">Chỉ xem (Read-Only)</span>
+          <span>Chạm màn hình để ẩn/hiện HUD</span>
+        </div>
+      </div>
+
+      <!-- Hard-Revoke / Ended Screen -->
+      <div class="ended-banner" id="ended">
+        <div>
+          <h3 style="margin:0 0 6px">Phiên test đã kết thúc</h3>
+          <p style="margin:0;color:var(--muted)">Token xem trực tiếp đã được thu hồi tự động.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Desktop Right Sideview (>=768px) -->
+    <aside class="sideview">
+      <div class="hud-row">
+        <strong>Live Device Viewer</strong>
+        <span class="badge" id="status">connecting…</span>
+      </div>
+
+      <div class="card">
+        <div class="hud-row" style="margin-bottom:6px">
+          <span style="color:var(--muted)">Quyền điều khiển</span>
+          <span class="badge ok" id="lease-badge">Agent (Read-Only)</span>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn warn" id="lease-btn">Take Control</button>
+          <button class="btn" id="snap">Snap</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="font-weight:600;margin-bottom:6px">Tiến độ bài test</div>
+        <div id="desk-step" style="color:var(--text);margin-bottom:6px">Đang chờ bước test…</div>
+        <div class="bar-track"><div class="bar-fill" id="desk-bar"></div></div>
+        <div id="desk-steps" style="margin-top:8px;font-size:12px;color:var(--muted)"></div>
+      </div>
+
+      <div class="card" style="display:flex;flex-direction:column;gap:6px">
+        <label>FPS: <span id="fpsv">5</span> <input id="fps" type="range" min="1" max="15" value="5" style="width:100%"></label>
+        <label>Quality: <span id="qv">70</span> <input id="q" type="range" min="20" max="95" value="70" style="width:100%"></label>
+        <div style="display:flex;gap:6px">
+          <input id="txt" type="text" placeholder="text (cần Take Control)" style="flex:1;padding:5px;border-radius:6px;border:1px solid var(--border);background:var(--card);color:var(--text)">
+          <button class="btn primary" id="send">Send</button>
+        </div>
+      </div>
+
+      <div class="card"><pre id="stats">–</pre></div>
+    </aside>
+  </div>
+
+  <script>
+    const params = new URLSearchParams(location.search);
+    const tok = params.get('token') || '';
+    const refreshUrl = params.get('refresh_url') || '';
+    // Scrub sensitive query params from browser URL bar immediately.
+    if (params.has('token') || params.has('ticket')) {
+      history.replaceState(null, '', location.pathname);
+    }
+
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(tok)}`);
+    ws.binaryType = 'arraybuffer';
+
+    const cv = document.getElementById('c');
+    const cx = cv.getContext('2d');
+    const $ = id => document.getElementById(id);
+    let frames = 0, lat = [], dn = null, leaseOwner = 'agent', sessionToken = tok;
+
+    // Periodic sliding token refresh for long-running tests.
+    let refreshTimer = null;
+    if (refreshUrl && sessionToken) {
+      refreshTimer = setInterval(async () => {
+        try {
+          const r = await fetch(refreshUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token: sessionToken })
+          });
+          if (!r.ok) { clearInterval(refreshTimer); }
+        } catch (_) {}
+      }, 180000);
+    }
+
+    function updateLeaseUI(owner) {
+      leaseOwner = owner;
+      const isHuman = owner === 'human';
+      cv.classList.toggle('interactive', isHuman);
+      $('lease-badge').textContent = isHuman ? 'Human Control' : 'Agent (Read-Only)';
+      $('lease-badge').className = `badge ${isHuman ? 'warn' : 'ok'}`;
+      $('lease-btn').textContent = isHuman ? 'Release' : 'Take Control';
+      $('mob-lease').textContent = isHuman ? 'Đang điều khiển tay' : 'Chỉ xem (Read-Only)';
+    }
+
+    function updateProgressUI(p) {
+      const pct = p.total > 0 ? Math.min(100, Math.round((p.step / p.total) * 100)) : 0;
+      const text = p.total > 0 ? `Bước ${p.step}/${p.total} · ${p.label}` : (p.label || 'Running');
+      $('mob-step').textContent = text;
+      $('desk-step').textContent = text;
+      $('mob-bar').style.width = `${pct}%`;
+      $('desk-bar').style.width = `${pct}%`;
+      if (Array.isArray(p.steps) && p.steps.length) {
+        $('desk-steps').innerHTML = p.steps.map(s => `<div>• ${s}</div>`).join('');
+      }
+    }
+
+    ws.onopen = () => {
+      $('status').textContent = 'connected';
+      $('status').className = 'badge ok';
+      sendCfg();
+    };
+    ws.onclose = ev => {
+      if (refreshTimer) clearInterval(refreshTimer);
+      $('status').textContent = ev.code === 4410 ? 'revoked' : 'closed';
+      $('status').className = 'badge err';
+      if (ev.code === 4410) $('ended').classList.add('show');
+    };
+
+    ws.onmessage = async ev => {
+      if (typeof ev.data === 'string') {
+        const m = JSON.parse(ev.data);
+        if (m.t === 'lease') return updateLeaseUI(m.owner);
+        if (m.t === 'progress') return updateProgressUI(m);
+        if (m.t === 'stats') {
+          $('mob-fps').textContent = `${m.sent_ps ?? 0} FPS`;
+          $('stats').textContent =
+            `sent/s: ${m.sent_ps} | kbps: ${m.kbps}\n` +
+            `quality: ${m.quality} | scale: ${m.scale}\n` +
+            `frames: ${frames} | lat med: ${med(lat)}ms`;
+        }
+        return;
+      }
+      const dv = new DataView(ev.data), id = dv.getUint32(1), ts = dv.getFloat64(5);
+      const blob = new Blob([ev.data.slice(26)], { type: 'image/jpeg' });
+      const bmp = await createImageBitmap(blob);
+      cv.width = bmp.width; cv.height = bmp.height;
+      cx.drawImage(bmp, 0, 0);
+      frames++;
+      lat.push(Math.round(Date.now() - ts * 1000));
+      if (lat.length > 50) lat.shift();
+      ws.send(JSON.stringify({ t: 'ack', id }));
+    };
+
+    const med = a => a.length ? [...a].sort((x, y) => x - y)[a.length >> 1] : '-';
+    function sendCfg() {
+      ws.send(JSON.stringify({ t: 'config', fps: +$('fps').value, quality: +$('q').value }));
+      $('fpsv').textContent = $('fps').value;
+      $('qv').textContent = $('q').value;
+    }
+    ['fps', 'q'].forEach(id => $(id).oninput = sendCfg);
+    $('snap').onclick = () => ws.send(JSON.stringify({ t: 'snap' }));
+    $('lease-btn').onclick = () => {
+      ws.send(JSON.stringify({ t: leaseOwner === 'human' ? 'lease.release' : 'lease.acquire' }));
+    };
+    $('send').onclick = () => {
+      if (leaseOwner === 'human') ws.send(JSON.stringify({ t: 'text', s: $('txt').value }));
+    };
+
+    const pos = e => { const r = cv.getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]; };
+    cv.onpointerdown = e => {
+      if (leaseOwner !== 'human') {
+        $('mob-hud').classList.toggle('hidden-hud');
+        return;
+      }
+      dn = [...pos(e), performance.now()];
+      cv.setPointerCapture(e.pointerId);
+    };
+    cv.onpointerup = e => {
+      if (leaseOwner !== 'human' || !dn) return;
+      const [x, y] = pos(e);
+      const d = Math.hypot(x - dn[0], y - dn[1]);
+      if (d < 0.01) ws.send(JSON.stringify({ t: 'tap', nx: x, ny: y, id: Date.now() }));
+      else ws.send(JSON.stringify({ t: 'swipe', nx1: dn[0], ny1: dn[1], nx2: x, ny2: y, ms: Math.max(120, performance.now() - dn[2]), id: Date.now() }));
+      dn = null;
+    };
+  </script>
+</body>
+</html>

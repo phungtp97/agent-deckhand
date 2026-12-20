@@ -1,0 +1,991 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Remote Worker · Live Dashboard</title>
+<link rel="modulepreload" href="discord-sdk.mjs" />
+<!--RW_CONFIG-->
+<style>
+  :root {
+    --canvas: #f8fafc;
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --accent: #0070f3;
+    --accent-soft: #eff6ff;
+    --green: #16a34a;
+    --green-soft: #f0fdf4;
+    --green-border: #bbf7d0;
+    --amber: #d97706;
+    --amber-soft: #fffbeb;
+    --amber-border: #fde68a;
+    --red: #dc2626;
+    --red-soft: #fef2f2;
+    --red-border: #fecaca;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  }
+  [data-theme="dark"] {
+    --canvas: #0f1117;
+    --surface: #161922;
+    --surface-2: #1e2330;
+    --border: #2a3142;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #3b82f6;
+    --accent-soft: #172554;
+    --green: #4ade80;
+    --green-soft: #052e16;
+    --green-border: #14532d;
+    --amber: #fbbf24;
+    --amber-soft: #2e1f05;
+    --amber-border: #78350f;
+    --red: #f87171;
+    --red-soft: #2f0d0d;
+    --red-border: #7f1d1d;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--canvas);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 14px 14px 40px;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .title-row { display: flex; align-items: center; gap: 8px; }
+  h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -0.01em; }
+  .header-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    margin-bottom: 12px;
+  }
+  .card-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    margin: 0 0 10px;
+  }
+  button, .btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 6px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  button:hover:not(:disabled) { background: var(--surface-2); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  button.primary:hover:not(:disabled) { filter: brightness(1.06); background: var(--accent); }
+  button.danger {
+    color: var(--red);
+    border-color: var(--red-border);
+    background: var(--red-soft);
+  }
+  button.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--muted);
+  }
+  .badge.ok, .badge.online, .badge.succeeded {
+    color: var(--green);
+    background: var(--green-soft);
+    border-color: var(--green-border);
+  }
+  .badge.busy, .badge.running, .badge.queued {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-color: var(--accent);
+  }
+  .badge.resuming, .badge.warn {
+    color: var(--amber);
+    background: var(--amber-soft);
+    border-color: var(--amber-border);
+  }
+  .badge.failed, .badge.offline, .badge.cancelled {
+    color: var(--red);
+    background: var(--red-soft);
+    border-color: var(--red-border);
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: currentColor;
+  }
+  .tabs {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    margin-bottom: 10px;
+  }
+  .tab {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .tab.sel {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .metric {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .metric-label { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+  .metric-val { font-family: var(--mono); font-size: 12px; font-weight: 600; word-break: break-word; }
+  .bar {
+    height: 6px;
+    background: var(--border);
+    border-radius: 999px;
+    overflow: hidden;
+    margin-top: 6px;
+  }
+  .bar > span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    border-radius: 999px;
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+  .chip {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    margin-top: 10px;
+  }
+  .check {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .filters { display: flex; gap: 6px; flex-wrap: wrap; }
+  .task-row {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 10px;
+    margin-bottom: 8px;
+    background: var(--surface);
+  }
+  .task-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .task-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .mono { font-family: var(--mono); }
+  .muted { color: var(--muted); font-size: 12px; }
+  pre.logbox {
+    margin: 8px 0 0;
+    padding: 9px 10px;
+    border-radius: 6px;
+    background: #0b1020;
+    color: #dbeafe;
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.45;
+    overflow-x: auto;
+    max-height: 260px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .gallery {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 10px;
+  }
+  .art-card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--surface-2);
+    display: flex;
+    flex-direction: column;
+  }
+  .art-card img, .art-card video {
+    width: 100%;
+    height: 200px;
+    object-fit: cover;
+    background: #0b1020;
+    display: block;
+    cursor: pointer;
+  }
+  .art-foot {
+    padding: 7px 9px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+  }
+  .art-name {
+    font-family: var(--mono);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .toast {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    background: var(--text);
+    color: var(--surface);
+    padding: 8px 12px;
+    border-radius: 8px;
+    font-size: 12px;
+    max-width: 90vw;
+    z-index: 60;
+    display: none;
+  }
+  .modal-bg {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.78);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 50;
+  }
+  .modal-bg.open { display: flex; }
+  .modal-box {
+    max-width: 94vw;
+    max-height: 92vh;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .modal-box img, .modal-box video {
+    max-width: 88vw;
+    max-height: 78vh;
+    border-radius: 6px;
+    background: #000;
+  }
+  .auth-card {
+    max-width: 420px;
+    margin: 10vh auto;
+  }
+  .auth-card input {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 12px;
+    margin: 8px 0 10px;
+  }
+  .empty { color: var(--muted); font-size: 12px; padding: 12px 0; text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="title-row">
+      <h1>Remote Worker</h1>
+      <span id="connBadge" class="badge">Connecting…</span>
+      <span id="userChip" class="chip" style="display:none"></span>
+    </div>
+    <div class="header-actions" id="mainActions" style="display:none">
+      <button id="autoBtn" class="active">Auto 3s</button>
+      <button id="refreshBtn">Refresh</button>
+      <button id="themeBtn">Theme</button>
+      <button id="logoutBtn" title="Clear saved session ticket">Lock</button>
+    </div>
+  </header>
+
+  <div id="authView" class="card auth-card" style="display:none">
+    <h2 class="card-title">Open Live Dashboard</h2>
+    <p class="muted" style="margin:0">
+      Open the signed <strong>Open Dashboard</strong> link from the pinned Discord message, or paste a UI ticket / Bearer token below.
+    </p>
+    <input id="tokenInput" type="password" placeholder="ui.1234567890.abcdef…" autocomplete="off" />
+    <div style="display:flex;gap:8px;align-items:center">
+      <button id="loginBtn" class="primary">Unlock</button>
+      <span id="authErr" class="muted" style="color:var(--red)"></span>
+    </div>
+  </div>
+
+  <div id="appView" style="display:none">
+    <div id="workerTabs" class="tabs"></div>
+
+    <div id="capacityCard" class="card"></div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Tasks</span>
+        <div class="filters" id="taskFilters"></div>
+      </div>
+      <div id="tasksList"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Artifacts (Screenshots &amp; MP4 Videos)</span>
+        <span id="artCount" class="muted mono"></span>
+      </div>
+      <div id="artifactsGrid" class="gallery"></div>
+    </div>
+  </div>
+</div>
+
+<div id="modalBg" class="modal-bg">
+  <div class="modal-box">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+      <span id="modalTitle" class="mono" style="font-size:12px"></span>
+      <div style="display:flex;gap:6px">
+        <a id="modalDl" class="btn" download>Download</a>
+        <button id="modalClose">Close</button>
+      </div>
+    </div>
+    <div id="modalContent" style="display:flex;justify-content:center"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+(() => {
+  const BASE = window.location.pathname.replace(/\/+$/, "");
+  const STORE_KEY = "rw_ui_token";
+  const THEME_KEY = "rw_ui_theme";
+
+  let token = "";
+  let state = null;
+  let activeWorkerId = null;
+  let taskFilter = "all";
+  let expandedLogs = new Set();
+  let logCache = {};
+  let autoRefresh = true;
+  let pollTimer = null;
+  let postToDiscord = false;
+  let busyAction = false;
+
+  const $ = (id) => document.getElementById(id);
+
+  function setTheme(t) {
+    document.documentElement.setAttribute("data-theme", t);
+    localStorage.setItem(THEME_KEY, t);
+  }
+  const savedTheme = localStorage.getItem(THEME_KEY);
+  setTheme(savedTheme || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+  $("themeBtn").onclick = () => {
+    const cur = document.documentElement.getAttribute("data-theme");
+    setTheme(cur === "dark" ? "light" : "dark");
+  };
+
+  function toast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.style.display = "block";
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => { el.style.display = "none"; }, 2800);
+  }
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => (
+      { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+    ));
+  }
+
+  function fmtBytes(n) {
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  function fmtAge(ts) {
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(ts || 0));
+    if (diff < 60) return diff + "s ago";
+    if (diff < 3600) return Math.floor(diff / 60) + "m ago";
+    if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
+    return Math.floor(diff / 86400) + "d ago";
+  }
+
+  const SESSION_KEY = "rw_ui_session";
+
+  function saveSession(ticket, exp, username) {
+    try {
+      localStorage.setItem(SESSION_KEY, JSON.stringify({ ticket, exp: exp || 0, username: username || "" }));
+    } catch (_) {}
+    try { sessionStorage.setItem(STORE_KEY, ticket); } catch (_) {}
+  }
+
+  function clearSession() {
+    try { localStorage.removeItem(SESSION_KEY); } catch (_) {}
+    try { sessionStorage.removeItem(STORE_KEY); } catch (_) {}
+  }
+
+  function getCachedSession() {
+    try {
+      const raw = localStorage.getItem(SESSION_KEY);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      if (!obj || !obj.ticket) return null;
+      if (obj.exp && (Date.now() / 1000) >= (Number(obj.exp) - 120)) return null;
+      return obj;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Bootstrap ticket from ?t= and strip it from address bar immediately.
+  const qs = new URLSearchParams(window.location.search);
+  const urlTok = (qs.get("t") || "").trim();
+  if (urlTok) {
+    try { sessionStorage.setItem(STORE_KEY, urlTok); } catch (_) {}
+    qs.delete("t");
+    const clean = window.location.pathname + (qs.toString() ? "?" + qs.toString() : "") + window.location.hash;
+    window.history.replaceState({}, "", clean);
+  }
+  try { token = sessionStorage.getItem(STORE_KEY) || ""; } catch (_) { token = ""; }
+
+  async function api(path, opts = {}) {
+    const headers = { ...(opts.headers || {}), Authorization: "Bearer " + token };
+    if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+    const res = await fetch(BASE + path, { ...opts, headers });
+    if (res.status === 401) {
+      clearSession();
+      showAuth("Session expired or invalid ticket.");
+      throw new Error("unauthorized");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    return data;
+  }
+
+  function showAuth(errMsg = "") {
+    $("appView").style.display = "none";
+    $("mainActions").style.display = "none";
+    $("authView").style.display = "block";
+    $("authErr").textContent = errMsg;
+    $("connBadge").className = "badge offline";
+    $("connBadge").textContent = "Locked";
+    stopPoll();
+  }
+
+  function showApp() {
+    $("authView").style.display = "none";
+    $("appView").style.display = "block";
+    $("mainActions").style.display = "flex";
+    startPoll();
+  }
+
+  $("loginBtn").onclick = async () => {
+    const v = $("tokenInput").value.trim();
+    if (!v) return;
+    token = v;
+    $("authErr").textContent = "";
+    if (!v.startsWith("ui.")) {
+      // A pasted serve token is exchanged for a short-lived UI ticket, so the
+      // long-lived token never lands in sessionStorage or in ?t= media URLs.
+      try {
+        const res = await api("/api/ui-ticket", { method: "POST", body: "{}" });
+        token = res.ui_ticket;
+      } catch (_) {
+        return;
+      }
+    }
+    $("tokenInput").value = "";
+    try { sessionStorage.setItem(STORE_KEY, token); } catch (_) {}
+    loadState(true);
+  };
+  $("tokenInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("loginBtn").click();
+  });
+  $("logoutBtn").onclick = () => {
+    clearSession();
+    token = "";
+    showAuth("Cleared saved ticket.");
+  };
+
+  $("autoBtn").onclick = () => {
+    autoRefresh = !autoRefresh;
+    $("autoBtn").classList.toggle("active", autoRefresh);
+    $("autoBtn").textContent = autoRefresh ? "Auto 3s" : "Paused";
+    if (autoRefresh) startPoll(); else stopPoll();
+  };
+  $("refreshBtn").onclick = () => loadState(true);
+
+  function startPoll() {
+    stopPoll();
+    if (!autoRefresh) return;
+    pollTimer = setInterval(() => loadState(false), 3000);
+  }
+  function stopPoll() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  }
+
+  function artifactUrl(name) {
+    return `${BASE}/artifacts/${encodeURIComponent(name)}?t=${encodeURIComponent(token)}`;
+  }
+
+  function openModal(item) {
+    $("modalTitle").textContent = item.name;
+    const url = artifactUrl(item.name);
+    $("modalDl").href = url;
+    $("modalDl").download = item.name;
+    $("modalContent").innerHTML = item.kind === "video"
+      ? `<video controls playsinline autoplay src="${esc(url)}"></video>`
+      : `<img src="${esc(url)}" alt="${esc(item.name)}" />`;
+    $("modalBg").classList.add("open");
+  }
+  $("modalClose").onclick = () => {
+    $("modalBg").classList.remove("open");
+    $("modalContent").innerHTML = "";
+  };
+  $("modalBg").onclick = (e) => {
+    if (e.target === $("modalBg")) $("modalClose").click();
+  };
+
+  async function loadState(manual = false) {
+    if (!token) { showAuth(); return; }
+    try {
+      const data = await api("/api/state");
+      state = data;
+      if (!activeWorkerId || !(data.workers || []).some((w) => w.worker_id === activeWorkerId)) {
+        activeWorkerId = data.workers && data.workers[0] ? data.workers[0].worker_id : null;
+      }
+      if ($("appView").style.display === "none") showApp();
+      $("connBadge").className = "badge ok";
+      $("connBadge").innerHTML = `<span class="dot"></span>Live`;
+      render();
+      if (manual) toast("Refreshed");
+    } catch (e) {
+      if (e.message !== "unauthorized") {
+        $("connBadge").className = "badge warn";
+        $("connBadge").textContent = "Reconnecting…";
+      }
+    }
+  }
+
+  async function takeScreenshot() {
+    if (busyAction) return;
+    busyAction = true;
+    render();
+    try {
+      const res = await api("/api/screenshot", {
+        method: "POST",
+        body: JSON.stringify({ post_to_discord: postToDiscord }),
+      });
+      toast(res.discord_message_id ? "Screenshot saved & posted to Discord" : "Screenshot saved");
+      await loadState(false);
+    } catch (e) {
+      toast("Screenshot error: " + e.message);
+    } finally {
+      busyAction = false;
+      render();
+    }
+  }
+
+  async function toggleRecord() {
+    if (busyAction) return;
+    const recs = (state && state.active_recordings) || [];
+    busyAction = true;
+    render();
+    try {
+      if (recs.length > 0) {
+        const res = await api("/api/screenrecord/stop", {
+          method: "POST",
+          body: JSON.stringify({ recording_id: recs[0].recording_id, post_to_discord: postToDiscord }),
+        });
+        toast(res.discord_message_id ? "Recording saved & uploaded to Discord" : "Recording saved: " + res.artifact_name);
+      } else {
+        await api("/api/screenrecord/start", {
+          method: "POST",
+          body: JSON.stringify({ max_duration_s: 45, bit_rate: 1500000 }),
+        });
+        toast("Recording started (max 45s)…");
+      }
+      await loadState(false);
+    } catch (e) {
+      toast("Recording error: " + e.message);
+    } finally {
+      busyAction = false;
+      render();
+    }
+  }
+
+  async function cancelTask(tid) {
+    try {
+      await api("/api/tasks/" + encodeURIComponent(tid) + "/cancel", { method: "POST", body: "{}" });
+      toast("Cancelled " + tid);
+      await loadState(false);
+    } catch (e) {
+      toast("Cancel failed: " + e.message);
+    }
+  }
+
+  async function toggleLog(tid) {
+    if (expandedLogs.has(tid)) {
+      expandedLogs.delete(tid);
+      renderTasks();
+      return;
+    }
+    expandedLogs.add(tid);
+    renderTasks();
+    try {
+      const data = await api("/api/tasks/" + encodeURIComponent(tid) + "/logs");
+      logCache[tid] = data.lines || [];
+      renderTasks();
+    } catch (e) {
+      logCache[tid] = ["Failed to fetch logs: " + e.message];
+      renderTasks();
+    }
+  }
+
+  function render() {
+    if (!state) return;
+    const workers = state.workers || [];
+    const tabsEl = $("workerTabs");
+    tabsEl.innerHTML = workers.map((w) => {
+      const sel = w.worker_id === activeWorkerId ? "sel" : "";
+      const st = (w.status || "online").toLowerCase();
+      const dotColor = st === "offline" ? "var(--red)" : (st === "busy" ? "var(--accent)" : (st === "resuming" ? "var(--amber)" : "var(--green)"));
+      const cnt = w.active_tasks > 0 ? ` <span class="badge busy">${w.active_tasks}</span>` : "";
+      return `<div class="tab ${sel}" data-wid="${esc(w.worker_id)}"><span class="dot" style="background:${dotColor}"></span><span class="mono">${esc(w.worker_id)}</span>${cnt}</div>`;
+    }).join("");
+    tabsEl.querySelectorAll(".tab").forEach((el) => {
+      el.onclick = () => { activeWorkerId = el.getAttribute("data-wid"); render(); };
+    });
+
+    const active = workers.find((w) => w.worker_id === activeWorkerId) || workers[0];
+    renderCapacity(active, workers.indexOf(active) === 0);
+    renderFilters();
+    renderTasks();
+    renderArtifacts();
+  }
+
+  function renderCapacity(w, isLocal) {
+    if (!w) { $("capacityCard").innerHTML = ""; return; }
+    const memUsed = Number(w.mem_used_mib || 0);
+    const memTot = Number(w.mem_total_mib || 0);
+    const memPct = memTot > 0 ? Math.min(100, Math.round(memUsed / memTot * 100)) : 0;
+    const cap = w.capacity || {};
+    const sdks = Object.entries(cap.sdks || {}).filter(([, v]) => Boolean(v)).map(([k]) => k);
+    const agents = Object.keys(cap.coding_agents || {});
+    const devices = ((w.android_info || {}).devices || []).filter((d) => d.state === "device");
+    const repos = w.allowed_repos || [];
+    const recs = state.active_recordings || [];
+    const recActive = recs.length > 0;
+
+    let html = `
+      <div class="card-title">
+        <span>${esc(w.worker_id)} · <span class="muted mono">${esc(w.host || "-")}</span></span>
+        <span class="badge ${esc(w.status || "online")}"><span class="dot"></span>${esc((w.status || "online").toUpperCase())}</span>
+      </div>
+      <div class="metrics">
+        <div class="metric">
+          <div class="metric-label">Memory</div>
+          <div class="metric-val">${(memUsed/1024).toFixed(1)} / ${(memTot/1024).toFixed(1)} GB (${memPct}%)</div>
+          <div class="bar"><span style="width:${memPct}%"></span></div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">CPU</div>
+          <div class="metric-val">${Number(w.cpu_pct || 0).toFixed(1)}%${cap.cpu_cores ? ` · ${cap.cpu_cores} cores` : ""}</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">Android Devices</div>
+          <div class="metric-val">${devices.length ? esc(devices.map((d) => d.id).join(", ")) : "none online"}</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">Active Tasks</div>
+          <div class="metric-val">${Number(w.active_tasks || 0)}</div>
+        </div>
+      </div>`;
+
+    if (sdks.length || agents.length || repos.length) {
+      html += `<div style="display:grid;gap:6px;margin-top:6px">`;
+      if (repos.length) html += `<div><span class="muted">Repos:</span><div class="chips">${repos.map((r) => `<span class="chip">${esc(r)}</span>`).join("")}</div></div>`;
+      if (sdks.length) html += `<div><span class="muted">SDKs:</span><div class="chips">${sdks.map((s) => `<span class="chip">${esc(s)}</span>`).join("")}</div></div>`;
+      if (agents.length) html += `<div><span class="muted">Coding Agents:</span><div class="chips">${agents.map((a) => `<span class="chip">${esc(a)}</span>`).join("")}</div></div>`;
+      html += `</div>`;
+    }
+
+    if (isLocal) {
+      html += `
+        <div class="controls">
+          <button id="shotBtn" class="primary" ${busyAction ? "disabled" : ""}>Screenshot</button>
+          <button id="recBtn" class="${recActive ? "danger" : ""}" ${busyAction ? "disabled" : ""}>
+            ${recActive ? `Stop Recording (${recs[0].elapsed_s}s)` : "Start Recording"}
+          </button>
+          ${state.discord_connected ? `<label class="check"><input id="dcCheck" type="checkbox" ${postToDiscord ? "checked" : ""} /> Also post to Discord</label>` : ""}
+        </div>`;
+    }
+    $("capacityCard").innerHTML = html;
+    if (isLocal) {
+      $("shotBtn").onclick = takeScreenshot;
+      $("recBtn").onclick = toggleRecord;
+      const dc = $("dcCheck");
+      if (dc) dc.onchange = () => { postToDiscord = dc.checked; };
+    }
+  }
+
+  function renderFilters() {
+    const items = [["all", "All"], ["running", "Running"], ["succeeded", "Succeeded"], ["failed", "Failed"]];
+    const el = $("taskFilters");
+    el.innerHTML = items.map(([k, lbl]) => `<button data-f="${k}" class="${taskFilter === k ? "active" : ""}">${lbl}</button>`).join("");
+    el.querySelectorAll("button").forEach((b) => {
+      b.onclick = () => { taskFilter = b.getAttribute("data-f"); renderTasks(); renderFilters(); };
+    });
+  }
+
+  function renderTasks() {
+    if (!state) return;
+    const workers = state.workers || [];
+    const active = workers.find((w) => w.worker_id === activeWorkerId) || workers[0];
+    let tasks = active ? (active.tasks || []) : [];
+    if (taskFilter === "running") tasks = tasks.filter((t) => t.status === "running" || t.status === "queued");
+    else if (taskFilter !== "all") tasks = tasks.filter((t) => t.status === taskFilter);
+
+    const el = $("tasksList");
+    if (!tasks.length) {
+      el.innerHTML = `<div class="empty">No tasks match filter.</div>`;
+      return;
+    }
+    el.innerHTML = tasks.map((t) => {
+      const tid = t.task_id || "-";
+      const st = String(t.status || "unknown");
+      const pct = Number(t.progress || 0);
+      const isOpen = expandedLogs.has(tid);
+      const lines = logCache[tid] || t.live_log_tail || [];
+      const canCancel = st === "running" || st === "queued";
+      return `
+        <div class="task-row">
+          <div class="task-head">
+            <div class="task-meta">
+              <span class="badge ${esc(st)}"><span class="dot"></span>${esc(st)}</span>
+              <span class="mono" style="font-weight:600">${esc(tid)}</span>
+              <span class="chip">${esc(t.kind || "-")}</span>
+              <span class="muted mono">${pct}%${t.elapsed_s ? ` · ${t.elapsed_s}s` : ""}</span>
+            </div>
+            <div style="display:flex;gap:6px">
+              <button data-log="${esc(tid)}">${isOpen ? "Hide Log" : "Live Log"}</button>
+              ${canCancel ? `<button class="danger" data-cancel="${esc(tid)}">Cancel</button>` : ""}
+            </div>
+          </div>
+          <div class="muted" style="margin-top:4px">${esc(t.step_label || "")}</div>
+          ${(st === "running" || st === "queued") ? `<div class="bar"><span style="width:${pct}%"></span></div>` : ""}
+          ${t.error ? `<div style="color:var(--red);font-family:var(--mono);font-size:11px;margin-top:4px">${esc(t.error)}</div>` : ""}
+          ${isOpen ? `<pre class="logbox">${lines.length ? esc(lines.join("\n")) : "(no log output yet)"}</pre>` : ""}
+        </div>`;
+    }).join("");
+    el.querySelectorAll("[data-log]").forEach((b) => {
+      b.onclick = () => toggleLog(b.getAttribute("data-log"));
+    });
+    el.querySelectorAll("[data-cancel]").forEach((b) => {
+      b.onclick = () => cancelTask(b.getAttribute("data-cancel"));
+    });
+  }
+
+  function renderArtifacts() {
+    const arts = (state && state.artifacts) || [];
+    $("artCount").textContent = arts.length ? `${arts.length} item(s)` : "";
+    const grid = $("artifactsGrid");
+    if (!arts.length) {
+      grid.innerHTML = `<div class="empty" style="grid-column:1/-1">No screenshots or MP4 recordings yet.</div>`;
+      return;
+    }
+    grid.innerHTML = arts.map((a, idx) => {
+      const url = artifactUrl(a.name);
+      const media = a.kind === "video"
+        ? `<video controls playsinline preload="metadata" src="${esc(url)}" data-idx="${idx}"></video>`
+        : `<img loading="lazy" src="${esc(url)}" alt="${esc(a.name)}" data-idx="${idx}" />`;
+      return `
+        <div class="art-card">
+          ${media}
+          <div class="art-foot">
+            <span class="art-name" title="${esc(a.name)}">${esc(a.name)}</span>
+            <span class="muted" style="white-space:nowrap">${fmtBytes(a.size_bytes)} · ${fmtAge(a.mtime)}</span>
+          </div>
+        </div>`;
+    }).join("");
+    grid.querySelectorAll("[data-idx]").forEach((el) => {
+      const item = arts[Number(el.getAttribute("data-idx"))];
+      if (item.kind === "image") el.onclick = () => openModal(item);
+      else el.ondblclick = () => openModal(item);
+    });
+  }
+
+  const isDiscordActivity = Boolean(qs.get("frame_id") && qs.get("instance_id"));
+
+  function showUserChip(username) {
+    if (!username) return;
+    const chip = $("userChip");
+    chip.textContent = "@" + username;
+    chip.style.display = "inline-flex";
+  }
+
+  function applyState(data) {
+    state = data;
+    if (!activeWorkerId || !(data.workers || []).some((w) => w.worker_id === activeWorkerId)) {
+      activeWorkerId = data.workers && data.workers[0] ? data.workers[0].worker_id : null;
+    }
+    if ($("appView").style.display === "none") showApp();
+    $("connBadge").className = "badge ok";
+    $("connBadge").innerHTML = `<span class="dot"></span>Live`;
+    render();
+  }
+
+  async function bootstrapDiscordActivity() {
+    $("connBadge").className = "badge busy";
+    $("connBadge").textContent = "Connecting…";
+    try {
+      let cfg = window.__RW_CONFIG__ || null;
+      if (!cfg) {
+        const cfgRes = await fetch(`${BASE}/api/config`, { cache: "no-store" });
+        cfg = await cfgRes.json().catch(() => ({}));
+      }
+      if (!cfg || !cfg.activity_enabled || !cfg.discord_client_id) {
+        showAuth(
+          "Discord Activity OAuth2 is not configured yet. Set DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, and DISCORD_ALLOWED_USER_IDS in worker.env, then restart remote-worker serve --discord-env."
+        );
+        return;
+      }
+
+      // Warm open fast path: reuse valid cached UI ticket immediately while SDK clears splash in background.
+      const cached = getCachedSession();
+      if (cached) {
+        token = cached.ticket;
+        showUserChip(cached.username);
+        loadState(false);
+        import(`${BASE}/discord-sdk.mjs`)
+          .then(({ DiscordSDK }) => new DiscordSDK(cfg.discord_client_id).ready())
+          .catch(() => {});
+        return;
+      }
+
+      // Cold open fast path: skip separate /api/config and /api/state RTTs via initial_state.
+      const { DiscordSDK } = await import(`${BASE}/discord-sdk.mjs`);
+      const sdk = new DiscordSDK(cfg.discord_client_id);
+      await sdk.ready();
+      const { code } = await sdk.commands.authorize({
+        client_id: cfg.discord_client_id,
+        response_type: "code",
+        state: "",
+        prompt: "none",
+        scope: ["identify"],
+      });
+      const tokRes = await fetch(`${BASE}/api/discord/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code }),
+      });
+      const tokData = await tokRes.json().catch(() => ({}));
+      if (!tokRes.ok) {
+        throw new Error(tokData.error || ("HTTP " + tokRes.status));
+      }
+      const uname = tokData.user && tokData.user.username ? tokData.user.username : "";
+      token = tokData.ui_ticket;
+      saveSession(token, tokData.expires_at, uname);
+      showUserChip(uname);
+      if (tokData.initial_state) {
+        applyState(tokData.initial_state);
+      } else {
+        loadState(false);
+      }
+      // Run authenticate in parallel so UI renders immediately.
+      sdk.commands.authenticate({ access_token: tokData.access_token }).catch(() => {});
+    } catch (e) {
+      showAuth("Discord Activity login failed: " + (e && e.message ? e.message : String(e)));
+    }
+  }
+
+  if (isDiscordActivity && !token) {
+    bootstrapDiscordActivity();
+  } else if (token) {
+    loadState(false);
+  } else {
+    showAuth();
+  }
+})();
+</script>
+</body>
+</html>
