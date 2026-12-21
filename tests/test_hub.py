@@ -65,6 +65,19 @@ class HubUnit(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_auto_update_only_for_same_branch_other_commit_once(self):
+        self.state.version = "feat/hub@bbb"
+        caps = {"deckhand_version": "feat/hub@aaa", "task_kinds": ["agent.run", "worker.control"]}
+        self.assertTrue(self.state.needs_update("w1", caps))
+        self.assertFalse(self.state.needs_update("w1", {**caps, "deckhand_version": "feat/hub@bbb"}))
+        self.assertFalse(self.state.needs_update("w1", {**caps, "deckhand_version": "main@aaa"}))
+        self.assertFalse(self.state.needs_update("w1", {**caps, "task_kinds": ["agent.run"]}))
+        self.state.store.meta_set("autoupdate:w1", "feat/hub@bbb")
+        self.assertFalse(self.state.needs_update("w1", caps))
+        self.cfg.auto_update_workers = False
+        self.state.store.meta_set("autoupdate:w1", "")
+        self.assertFalse(self.state.needs_update("w1", caps))
+
     def test_policy_refuses_protected_branch_and_sensitive_repo(self):
         online(self.state, "w1")
         with self.assertRaises(PolicyError):
@@ -506,6 +519,17 @@ if __name__ == "__main__":
 
 
 class ProgressLineUnit(unittest.TestCase):
+    def test_running_shows_live_tail_and_elapsed(self):
+        from hub.discord import progress_line
+
+        t = {"task_id": "t-1", "kind": "agent.run", "repo": "r", "status": "running", "worker_id": "w",
+             "params": {"agent": "agy"}, "created_at": time.time() - 42}
+        s = progress_line(t, ["step 1", "step 2"])
+        self.assertIn("⏱️ 4", s)
+        self.assertIn("step 2", s)
+        done = progress_line({**t, "status": "succeeded", "result": {}}, ["step 2"])
+        self.assertNotIn("step 2", done)
+
     def test_failed_agent_shows_exit_and_tail(self):
         from hub.discord import progress_line
 

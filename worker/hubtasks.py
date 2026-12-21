@@ -259,6 +259,7 @@ class HubToolbox:
             "git_status": git_status,
             "diff_stat": diff_stat,
             "tmux_session": session if tmux else None,
+            "worker_version": _version(),
         }
 
     def cancel_agent(self, tid: str) -> None:
@@ -370,3 +371,11 @@ def _git_summary(repo_dir: str, extra_secrets: tuple[str, ...]) -> tuple[str, st
         return redact_secrets(ds.strip(), extra_secrets), redact_secrets(st.strip(), extra_secrets)
     except Exception:
         return "", ""
+
+
+def _version() -> str:
+    try:
+        from hub.selfupdate import version
+        return version()
+    except Exception:
+        return "unknown"

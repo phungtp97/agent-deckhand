@@ -118,6 +118,7 @@ class HubConfig:
     artifact_ttl_days: int = 14
     artifact_max_mb: int = 300
     allow_test_kinds: bool = False
+    auto_update_workers: bool = True  # a worker on the hub's branch but another commit is told to update when it connects
     timezone: str = "UTC"             # cron schedules are written in this timezone, e.g. Asia/Ho_Chi_Minh
 
     @classmethod

@@ -153,6 +153,11 @@ class HubState:
         self._deferred = threading.local()  # notifications wait for the transaction to commit
         # Workers are offline until they say hello again after a hub restart.
         self.store.x("UPDATE workers SET online=0")
+        try:
+            from hub import selfupdate
+            self.version = selfupdate.version()
+        except Exception:
+            self.version = "unknown"
 
     # ---- notifications -----------------------------------------------------------------------
     def _notify(self, event: str, task: dict[str, Any] | None, **extra: Any) -> None:
@@ -236,6 +241,9 @@ class HubState:
             self.store.upsert_worker(wid, caps=caps, online=1, last_seen=now, resources=caps.get("resources") or {})
             self._notify("worker.online", None, worker_id=wid)
             self.assign_waiting()
+            if self.needs_update(wid, caps):
+                self.store.meta_set(f"autoupdate:{wid}", self.version)
+                threading.Timer(2.0, self._auto_update, args=(wid, caps.get("deckhand_version"))).start()
         elif typ == "worker.alert":
             a = {k: msg.get(k) for k in ("key", "level", "message")}
             self.store.add_event(None, wid, "worker.alert", a)
@@ -329,6 +337,29 @@ class HubState:
 
     def _log_text(self, tid: str) -> str:
         return "\n".join(str((e["body"] or {}).get("message", "")) for e in self.store.events(tid, 2000) if e["type"] == "log")
+
+    # ---- keeping workers on the hub's version -------------------------------------------------
+    def needs_update(self, wid: str, caps: dict[str, Any]) -> bool:
+        """Same branch as the hub, another commit, and not already tried for this hub version."""
+        wv, hv = str(caps.get("deckhand_version") or ""), self.version
+        if not getattr(self.cfg, "auto_update_workers", True) or "@" not in wv or "@" not in hv:
+            return False
+        if wv.split("@")[0] != hv.split("@")[0] or wv == hv:
+            return False
+        if "worker.control" not in (caps.get("task_kinds") or []):
+            return False
+        return self.store.meta_get(f"autoupdate:{wid}") != self.version
+
+    def _auto_update(self, wid: str, was: str | None) -> None:
+        a = {"key": "update", "level": "info",
+             "message": f"🔄 runs `{was}`, hub runs `{self.version}`: updating it automatically"}
+        try:
+            self.submit("worker.control", {"action": "update"}, Principal(name="hub"), worker_id=wid,
+                        origin={"via": "auto-update"}, queue=True, control=True)
+        except Exception as e:  # noqa: BLE001
+            a = {"key": "update", "level": "warn", "message": f"🔄 runs `{was}`, hub runs `{self.version}`; auto-update failed: {e}"}
+        self.store.add_event(None, wid, "worker.alert", a)
+        self._notify("worker.alert", None, worker_id=wid, alert=a)
 
     # ---- tasks -------------------------------------------------------------------------------
     def submit(

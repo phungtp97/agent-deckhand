@@ -30,6 +30,7 @@ GATEWAY_INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15)  # GUILDS, GUILD_M
 AGENTS = ("agy", "codex", "claude")
 MAX_ATTACH = 10 * 2**20  # Discord's default upload limit
 EDIT_EVERY_S = 3.0
+LIVE_LINES = 8  # agent output lines shown in the progress message while a task runs
 HELP = (
     "**deckhand hub**\n"
     "🎛️ `control`: control panel with buttons (workers, repos, doctor, tasks, hub, add worker)\n"
@@ -94,7 +95,7 @@ def _discord_ts(iso: str | None) -> float | None:
         return None
 
 
-def progress_line(t: dict[str, Any]) -> str:
+def progress_line(t: dict[str, Any], live: list[str] | None = None) -> str:
     icon = {"queued": "⏳", "dispatched": "📤", "running": "⚙️", "resuming": "🔌", "succeeded": "✅", "failed": "❌",
             "cancelled": "🛑"}.get(t["status"], "•")
     p = t.get("params") or {}
@@ -103,8 +104,14 @@ def progress_line(t: dict[str, Any]) -> str:
     if t.get("worker_id"):
         s += f" · {t['worker_id']}"
     prog = t.get("progress") or {}
-    if prog.get("message") and t["status"] not in ("succeeded", "failed", "cancelled"):
+    active = t["status"] not in ("succeeded", "failed", "cancelled")
+    if active and t["status"] == "running":
+        s += f" · ⏱️ {int(time.time() - (t.get('created_at') or time.time()))}s"
+    if prog.get("message") and active:
         s += f"\n> {str(prog['message'])[:300]}"
+    if live and active:
+        body = "\n".join(x[:160] for x in live)[-700:].replace("```", "ˋˋˋ")
+        s += f"\n```\n{body}\n```"
     if t.get("blocked_reason"):
         s += f"\n⚠️ {t['blocked_reason'][:300]}"
     res = t.get("result") or {}
@@ -117,6 +124,8 @@ def progress_line(t: dict[str, Any]) -> str:
             tail = "\n".join(str(res.get("output_tail") or "").splitlines()[-12:])[-900:]
             code = "timed out" if res.get("timed_out") else f"exit {res.get('exit_code')}"
             s += f"\n{code}" + (f"\n```\n{tail}\n```" if tail.strip() else " (no output)")
+        if t["status"] == "failed" and res.get("worker_version"):
+            s += f"\n🏷️ worker runs `{res['worker_version']}`"
         if res.get("tmux_session"):
             s += f"\nWatch: `tmux -L deckhand attach -t {res['tmux_session']}` on {t.get('worker_id')}"
     return s
@@ -136,6 +145,7 @@ class DiscordHubBot(Notifier):
         self.stop_event = asyncio.Event()
         self.seq = None
         self._last_edit: dict[str, float] = {}
+        self._trailing: set[str] = set()
         self._task_locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         self._update_lock = threading.Lock()
@@ -313,6 +323,20 @@ class DiscordHubBot(Notifier):
         except Exception as e:
             print(json.dumps({"event": "discord_update_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
 
+    def live_tail(self, tid: str, n: int = LIVE_LINES) -> list[str]:
+        lines: list[str] = []
+        for e in self.hub.store.events(tid, 60):
+            if e["type"] == "log":
+                lines.extend(str((e["body"] or {}).get("message", "")).splitlines())
+        return [x for x in lines if x.strip()][-n:]
+
+    def _trailing_edit(self, tid: str) -> None:
+        self._trailing.discard(tid)
+        try:
+            self.task_update("task.progress", tid, force=True)
+        except Exception as e:
+            print(json.dumps({"event": "discord_update_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
+
     def task_update(self, event: str, tid: str, force: bool = False) -> None:
         with self._locks_guard:
             lock = self._task_locks.setdefault(tid, threading.Lock())
@@ -342,9 +366,14 @@ class DiscordHubBot(Notifier):
         else:
             now = time.monotonic()
             if not (terminal or force) and now - self._last_edit.get(tid, 0) < EDIT_EVERY_S:
+                # Throttled: make sure the latest state still lands once the window passes.
+                if tid not in self._trailing:
+                    self._trailing.add(tid)
+                    threading.Timer(EDIT_EVERY_S, self._trailing_edit, args=(tid,)).start()
                 return
             self._last_edit[tid] = now
-            self.rest.edit_raw_payload(ch, msg_id, {"content": progress_line(t)[:1990], "components": task_components(t)})
+            live = None if terminal else self.live_tail(tid)
+            self.rest.edit_raw_payload(ch, msg_id, {"content": progress_line(t, live)[:1990], "components": task_components(t)})
         if terminal and not o.get("final_posted"):
             o["final_posted"] = True
             self.hub.store.update_task(tid, origin=o)
