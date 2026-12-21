@@ -203,6 +203,9 @@ class Hub:
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     return self.wfile.write(body)
+                if u.path == "/api/latency":
+                    days = float(parse_qs(u.query).get("days", ["7"])[0])
+                    return self._json(200, hub.store.latency_summary(days))
                 if u.path == "/api/state":
                     return self._json(200, hub.ui_state())
                 if u.path.startswith("/api/task/"):

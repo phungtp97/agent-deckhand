@@ -149,6 +149,19 @@ def cmd_status(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_latency(a: argparse.Namespace) -> int:
+    import urllib.request
+
+    cfg = HubConfig.load(a.config)
+    with urllib.request.urlopen(f"http://{cfg.bind}:{cfg.api_port}/api/latency?days={a.days}", timeout=5) as r:
+        data = json.loads(r.read())
+    if not data:
+        print("no measurements yet")
+    for k, v in data.items():
+        print(f"{k:28} n={v['n']:<4} p50={v['p50']:>8.1f}s  p90={v['p90']:>8.1f}s  max={v['max']:>8.1f}s")
+    return 0
+
+
 def add_parser(sub) -> None:
     p = sub.add_parser("hub", help="Run the hub: workers, tasks, coordinator inbox, Discord bot, schedules")
     p.add_argument("--config", default=os.environ.get("DECKHAND_HUB_CONFIG", DEFAULT_CONFIG_PATH))
@@ -174,3 +187,6 @@ def add_parser(sub) -> None:
     s.set_defaults(func=cmd_start)
     st = hs.add_parser("status", help="Workers, active and blocked tasks")
     st.set_defaults(func=cmd_status)
+    lt = hs.add_parser("latency", help="Per-step latency (Discord ack, coordinator pickup/reply, task start/total)")
+    lt.add_argument("--days", type=float, default=7)
+    lt.set_defaults(func=cmd_latency)

@@ -249,6 +249,8 @@ class HubMcp:
             st.add_event(None, None, "reply", {"inbox_id": a.get("inbox_id"), "text": str(a["text"])[:4000], "by": p.name})
             if inbox:
                 st.x("UPDATE inbox SET replied_at=? WHERE id=?", (time.time(), inbox["id"]))
+                if not inbox.get("replied_at"):
+                    st.latency("coordinator_reply_s", time.time() - inbox["created_at"], f"inbox:{inbox['id']}")
             return {"ok": True, **out}
         if name == "run":
             params = {k: a[k] for k in ("repo", "prompt", "agent", "branch", "model", "timeout_s") if a.get(k) is not None}

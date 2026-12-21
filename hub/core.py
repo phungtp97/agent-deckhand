@@ -240,6 +240,7 @@ class HubState:
             return
         if typ == "task.started":
             upd["status"] = "running"
+            self.store.latency("task_start_s", now - float(t["created_at"]), tid)
         elif typ == "task.progress":
             upd["status"] = "running"
             upd["progress"] = {"percent": msg.get("percent"), "message": str(msg.get("message") or "")}
@@ -257,6 +258,7 @@ class HubState:
             if st == "checkpointed":
                 st = "succeeded"
             upd.update(status=st, result=msg.get("result"), finished_at=now)
+            self.store.latency(f"task_total_s:{t['kind']}", now - float(t["created_at"]), tid)
             upd.update(self._review_result({**t, **upd}))
         self.store.update_task(tid, **upd)
         fresh = self.store.task(tid)

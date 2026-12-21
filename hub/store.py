@@ -264,9 +264,27 @@ class Store:
                 (now - lease_s,),
             )
             if row:
+                if row["claimed_at"] is None:
+                    self.latency("coordinator_pickup_s", now - row["created_at"], f"inbox:{row['id']}")
                 self.db.execute("UPDATE inbox SET claimed_at=?, claimed_by=? WHERE id=?", (now, who, row["id"]))
                 row["claimed_at"], row["claimed_by"] = now, who
             return row
+
+    def latency(self, metric: str, seconds: float, ref: str = "") -> None:
+        self.add_event(None, None, "latency", {"metric": metric, "s": round(float(seconds), 3), "ref": ref})
+
+    def latency_summary(self, days: float = 7) -> dict[str, dict[str, float]]:
+        rows = self.q("SELECT body FROM events WHERE type='latency' AND ts>?", (time.time() - days * 86400,))
+        by: dict[str, list[float]] = {}
+        for r in rows:
+            b = r["body"] or {}
+            by.setdefault(b.get("metric", "?"), []).append(float(b.get("s", 0)))
+        out = {}
+        for k, v in sorted(by.items()):
+            v.sort()
+            pick = lambda q: v[min(len(v) - 1, int(q * (len(v) - 1) + 0.5))]  # noqa: E731
+            out[k] = {"n": len(v), "p50": pick(0.5), "p90": pick(0.9), "max": v[-1]}
+        return out
 
     def inbox_waiting(self) -> list[dict[str, Any]]:
         return self.q("SELECT * FROM inbox WHERE replied_at IS NULL ORDER BY id")

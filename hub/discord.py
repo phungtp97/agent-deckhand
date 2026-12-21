@@ -75,6 +75,17 @@ def _ago(ts: float) -> str:
     return f"{s}s" if s < 90 else f"{s // 60} min" if s < 5400 else f"{s // 3600} h"
 
 
+def _discord_ts(iso: str | None) -> float | None:
+    if not iso:
+        return None
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def progress_line(t: dict[str, Any]) -> str:
     icon = {"queued": "⏳", "dispatched": "📤", "running": "⚙️", "resuming": "🔌", "succeeded": "✅", "failed": "❌",
             "cancelled": "🛑"}.get(t["status"], "•")
@@ -294,6 +305,9 @@ class DiscordHubBot(Notifier):
                     "message_reference": {"message_id": str(msg.get("id")), "fail_if_not_exists": False},
                     "allowed_mentions": {"parse": []},
                 }, None, 30.0)
+                sent_at = _discord_ts(msg.get("timestamp"))
+                if sent_at:
+                    await asyncio.to_thread(self.hub.store.latency, "discord_ack_s", time.time() - sent_at, str(msg.get("id")))
         except Exception as e:
             print(json.dumps({"event": "discord_message_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
 

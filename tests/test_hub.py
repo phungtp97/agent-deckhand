@@ -157,6 +157,8 @@ class HubUnit(unittest.TestCase):
         self.assertEqual(a["content"], "hello")
         self.assertIsNone(st.inbox_claim("muse", 900))
         self.assertIsNotNone(st.inbox_claim("muse", 0))  # lease expired, unreplied -> comes back
+        lat = st.latency_summary()
+        self.assertEqual(lat["coordinator_pickup_s"]["n"], 1)  # only the first claim counts
 
     def test_mcp_contract(self):
         online(self.state, "w1")
