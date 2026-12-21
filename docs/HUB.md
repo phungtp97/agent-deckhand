@@ -85,6 +85,7 @@ xfarm profile: run `scripts/hub-install.sh xfarm`. Everything stays on 127.0.0.1
 
 - `run <repo> [agy|codex|claude] <prompt>`: starts now, without the coordinator. The bot answers with a live progress message.
 - `status [task]`, `cancel <task>`, `workers`, `blocked`, `digest`.
+- `update check` lists new commits for the hub's branch. `update` fast-forwards, checks that the new code imports (and rolls back if it doesn't), then restarts the service; the bot says when it is back. Over SSH: `./deckhand hub update` then `sudo systemctl restart deckhand-hub`.
 - Anything else goes to the coordinator inbox. You get an instant "Got it (#id)". If the coordinator hasn't checked in for 10 min, the bot says so instead of leaving you guessing.
 
 **A running agent**

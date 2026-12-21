@@ -2,6 +2,7 @@
 
 * `@bot run <repo> [agy|codex|claude] <prompt>` starts work directly (no coordinator).
 * `@bot status [task]`, `cancel <task>`, `workers`, `blocked`, `digest`, `help`.
+* `@bot update [check]` pulls the hub's new code (fast-forward only) and restarts the service.
 * Anything else goes to the coordinator inbox and is acknowledged at once.
 
 The bot also edits a progress message per task, posts screenshots and videos when a task
@@ -13,6 +14,7 @@ import asyncio
 import json
 import os
 import re
+import signal
 import sys
 import threading
 import time
@@ -30,6 +32,7 @@ HELP = (
     "**deckhand hub**\n"
     "`run <repo> [agy|codex|claude] <prompt>`: start a coding agent now\n"
     "`status [task]` · `cancel <task>` · `workers` · `blocked` · `digest`\n"
+    "`update check` · `update`: pull the hub's new code and restart\n"
     "Anything else goes to the coordinator, who answers here."
 )
 
@@ -50,7 +53,7 @@ def parse_command(text: str) -> dict[str, Any]:
                 return {"cmd": "error", "error": "missing prompt"}
             return {"cmd": "run", "repo": repo, "agent": toks[1].lower(), "prompt": toks[2]}
         return {"cmd": "run", "repo": repo, "agent": "agy", "prompt": rest.strip()[len(repo):].strip()}
-    if h in ("status", "cancel", "workers", "blocked", "digest", "help"):
+    if h in ("status", "cancel", "workers", "blocked", "digest", "help", "update"):
         return {"cmd": h, "arg": rest.strip()}
     return {"cmd": "inbox", "text": t}
 
@@ -130,6 +133,9 @@ class DiscordHubBot(Notifier):
         self._last_edit: dict[str, float] = {}
         self._task_locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
+        self._update_lock = threading.Lock()
+        self.restart_pending = False
+        self.restart = lambda: os.kill(os.getpid(), signal.SIGTERM)  # the service manager starts us again
         hub.listeners.append(self._on_hub_event)
 
     # ---- Notifier ----------------------------------------------------------------------------
@@ -215,6 +221,8 @@ class DiscordHubBot(Notifier):
             return "\n".join(f"⚠️ `{t['task_id']}` {t['repo']}: {t['blocked_reason']}" for t in b[:15]) or "nothing is blocked"
         if cmd == "digest":
             return digest_text(digest(self.hub, 24))
+        if cmd == "update":
+            return self._update(c["arg"].lower() == "check", ch, mid)
         # coordinator inbox
         iid = self.hub.store.inbox_add("discord", c["text"], channel_id=ch, message_id=mid, author_id=str(author.get("id", "")),
                                        author_name=str(author.get("global_name") or author.get("username") or ""))
@@ -225,6 +233,49 @@ class DiscordHubBot(Notifier):
         elif time.time() - last > self.nudge_after_s:
             note = f" The coordinator last checked {_ago(last)} ago; it may be asleep. Your message stays in the inbox."
         return f"📨 Got it (#{iid}), queued for the coordinator.{note}"
+
+    def _update(self, only_check: bool, ch: str, mid: str) -> str:
+        from hub import selfupdate
+
+        if not self._update_lock.acquire(blocking=False):
+            return "an update is already running"
+        try:
+            if only_check:
+                c = selfupdate.check()
+                if not c["pending"]:
+                    return f"✅ up to date ({c['version']})"
+                return (f"⬆️ {len(c['pending'])} new commit(s) for {c['version']}:\n```\n" + "\n".join(c["pending"][:15])
+                        + "\n```\n`update` to install" + (" ⚠️ the checkout has local changes" if c["dirty"] else ""))
+            r = selfupdate.apply()
+            if r.get("error"):
+                return f"⛔ update failed: {r['error']}"
+            if not r["updated"]:
+                return f"✅ already up to date ({r['version']})"
+            head = f"⬆️ updated {r['old']} → {r['new']}" + (" (dependencies installed)" if r["deps"] else "")
+            body = "\n```\n" + "\n".join(r["commits"][:15]) + "\n```"
+            if not selfupdate.supervised():
+                return head + body + "\n⚠️ not running under systemd/launchd: restart the hub yourself to load the new code"
+            self.hub.store.meta_set("restart_notice", json.dumps({"channel_id": ch, "message_id": mid, "version": r["version"]}))
+            self.restart_pending = True
+            return head + body + "\nrestarting… running tasks continue on the workers"
+        except Exception as e:
+            return f"⛔ update failed: {str(e)[:300]}"
+        finally:
+            self._update_lock.release()
+
+    def announce_restart(self) -> None:
+        raw = self.hub.store.meta_get("restart_notice", "")
+        if not raw:
+            return
+        self.hub.store.meta_set("restart_notice", "")
+        from hub import selfupdate
+
+        n = json.loads(raw)
+        self.rest.send_raw_payload(n.get("channel_id") or self.channel_id, {
+            "content": f"✅ hub is back on {selfupdate.version()}",
+            **({"message_reference": {"message_id": n["message_id"], "fail_if_not_exists": False}} if n.get("message_id") else {}),
+            "allowed_mentions": {"parse": []},
+        }, timeout_s=30.0)
 
     # ---- hub events → Discord ----------------------------------------------------------------
     def _on_hub_event(self, event: str, task: dict[str, Any], extra: dict[str, Any]) -> None:
@@ -312,6 +363,10 @@ class DiscordHubBot(Notifier):
                 sent_at = _discord_ts(msg.get("timestamp"))
                 if sent_at:
                     await asyncio.to_thread(self.hub.store.latency, "discord_ack_s", time.time() - sent_at, str(msg.get("id")))
+            if self.restart_pending:
+                self.restart_pending = False
+                await asyncio.sleep(1)
+                self.restart()
         except Exception as e:
             print(json.dumps({"event": "discord_message_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
 
@@ -363,6 +418,7 @@ class DiscordHubBot(Notifier):
                             if ev == "READY":
                                 self.me = str((d.get("user") or {}).get("id") or "")
                                 print(json.dumps({"event": "discord_ready", "bot_user_id": self.me}), flush=True)
+                                asyncio.ensure_future(asyncio.to_thread(self.announce_restart))
                             elif ev == "MESSAGE_CREATE":
                                 asyncio.ensure_future(self._on_message(d))
             except asyncio.CancelledError:

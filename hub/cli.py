@@ -166,6 +166,20 @@ def cmd_latency(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_update(a: argparse.Namespace) -> int:
+    from hub import selfupdate
+
+    if a.check:
+        c = selfupdate.check()
+        print(json.dumps(c, indent=2))
+        return 0
+    r = selfupdate.apply()
+    print(json.dumps(r, indent=2))
+    if r.get("updated"):
+        print("restart to load it: sudo systemctl restart deckhand-hub  (macOS: launchctl kickstart -k gui/$(id -u)/dev.deckhand.hub)")
+    return 1 if r.get("error") else 0
+
+
 def add_parser(sub) -> None:
     p = sub.add_parser("hub", help="Run the hub: workers, tasks, coordinator inbox, Discord bot, schedules")
     p.add_argument("--config", default=os.environ.get("DECKHAND_HUB_CONFIG", DEFAULT_CONFIG_PATH))
@@ -194,3 +208,6 @@ def add_parser(sub) -> None:
     lt = hs.add_parser("latency", help="Per-step latency (Discord ack, coordinator pickup/reply, task start/total)")
     lt.add_argument("--days", type=float, default=7)
     lt.set_defaults(func=cmd_latency)
+    up = hs.add_parser("update", help="Fast-forward the hub's checkout and verify it imports (then restart the service)")
+    up.add_argument("--check", action="store_true", help="only show pending commits")
+    up.set_defaults(func=cmd_update)

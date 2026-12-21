@@ -470,3 +470,70 @@ class ProgressLineUnit(unittest.TestCase):
         self.assertIn("exit 2", line)
         self.assertIn("not logged in", line)
 
+
+
+class SelfUpdateUnit(unittest.TestCase):
+    """Fast-forward, import check and rollback, against throwaway clones of this repo."""
+
+    def setUp(self):
+        import subprocess as sp
+
+        from hub import selfupdate
+
+        self.sp, self.su = sp, selfupdate
+        self.tmp = tempfile.mkdtemp()
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.bare = os.path.join(self.tmp, "remote.git")
+        sp.run(["git", "clone", "-q", "--bare", here, self.bare], check=True)
+        self.hub_dir = os.path.join(self.tmp, "hubcheckout")
+        self.dev = os.path.join(self.tmp, "dev")
+        for d in (self.hub_dir, self.dev):
+            sp.run(["git", "clone", "-q", self.bare, d], check=True)
+        self.old_root = selfupdate.ROOT
+        selfupdate.ROOT = self.hub_dir
+
+    def tearDown(self):
+        self.su.ROOT = self.old_root
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def push(self, path, text):
+        with open(os.path.join(self.dev, path), "a") as f:
+            f.write(text)
+        g = ["git", "-C", self.dev, "-c", "user.email=t@t", "-c", "user.name=t"]
+        self.sp.run([*g, "commit", "-qam", f"change {path}"], check=True)
+        self.sp.run([*g, "push", "-q"], check=True)
+
+    def test_update_and_rollback(self):
+        self.assertEqual(self.su.apply()["updated"], False)
+        self.push("README.md", "\nupdate test\n")
+        self.assertEqual(len(self.su.check()["pending"]), 1)
+        r = self.su.apply()
+        self.assertTrue(r["updated"], r)
+        self.assertEqual(self.su.check()["pending"], [])
+        good = self.sp.run(["git", "-C", self.hub_dir, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.push("hub/server.py", "\nthis is not python(\n")
+        r = self.su.apply()
+        self.assertFalse(r["updated"])
+        self.assertIn("rolled back", r["error"])
+        now = self.sp.run(["git", "-C", self.hub_dir, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(now, good)
+
+    def test_bot_update_restarts_when_supervised(self):
+        from hub.discord import DiscordHubBot
+
+        st = HubState(HubConfig(data_dir=self.tmp, tokens=[]), Store(":memory:"), "s")
+        rest = FakeRest()
+        bot = DiscordHubBot(st, rest, "c1", ["u1"])
+        bot.me = "b1"
+        self.push("README.md", "\nbot update\n")
+        os.environ["INVOCATION_ID"] = "test"
+        try:
+            out = bot.handle_message({"id": "m1", "channel_id": "c1", "guild_id": "g", "author": {"id": "u1"},
+                                      "mentions": [{"id": "b1"}], "content": "<@b1> update"})
+        finally:
+            os.environ.pop("INVOCATION_ID", None)
+        self.assertIn("updated", out)
+        self.assertTrue(bot.restart_pending)
+        bot.announce_restart()
+        self.assertIn("back on", rest.sent[-1][1]["content"])
+        self.assertEqual(st.store.meta_get("restart_notice", ""), "")
