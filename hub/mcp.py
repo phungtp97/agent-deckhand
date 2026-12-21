@@ -36,6 +36,12 @@ HUB_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "inbox_peek",
+        "description": "How many messages wait for the coordinator and how long the oldest has waited. Claims nothing: "
+        "meant for a cheap wake-up hook; the woken session then calls inbox_next.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "reply",
         "description": "Answer an inbox message (posted as a reply in Discord), or post to the default channel when inbox_id is omitted. "
         "attach_task_artifacts attaches that task's screenshots/videos.",
@@ -239,6 +245,16 @@ class HubMcp:
                 "received_at": row["created_at"],
                 "waiting_s": round(time.time() - row["created_at"]),
             }
+        if name == "inbox_peek":
+            prev_peek = float(st.meta_get(f"last_peek:{p.name}", "0") or 0)
+            st.meta_set(f"last_peek:{p.name}", str(time.time()))
+            st.meta_set("coordinator_last_poll", str(time.time()))
+            st.meta_set("coordinator_name", p.name)
+            now = time.time()
+            waiting = [r for r in st.inbox_waiting() if not r["claimed_at"] or r["claimed_at"] < now - hub.cfg.inbox_lease_s]
+            blocked = hub.blocked()
+            return {"waiting": len(waiting), "oldest_s": round(now - waiting[0]["created_at"]) if waiting else 0,
+                    "blocked": len(blocked), "new_blocked": sum(1 for t in blocked if (t["blocked_at"] or 0) > prev_peek)}
         if name == "reply":
             inbox = st.inbox_get(int(a["inbox_id"])) if a.get("inbox_id") is not None else None
             files: list[str] = []

@@ -1,0 +1,152 @@
+# Hub: setup and operation
+
+The hub is one always-on process that every worker connects to. It keeps the coordinator
+inbox, routes tasks to the worker that fits, notices blocked work, runs schedules, and
+talks to Discord. It is a package inside deckhand (`hub/`), switched on by
+`"enabled": true` in `~/.config/deckhand/hub.json`.
+
+Design and trade-offs: [hub-mcp-brief.md](hub-mcp-brief.md) and [hub-flow.html](hub-flow.html).
+
+## Profiles
+
+| | personal | xfarm |
+|---|---|---|
+| Where | Small always-on VM (Tencent Cloud Singapore) | A local machine |
+| Listens on | The VM's Tailscale IP | 127.0.0.1 |
+| Public `/mcp` for a coordinator outside the tailnet | Yes, through Tailscale Funnel | No |
+| Discord bot | Yes | No |
+| Coordinator | Muse | A local or approved AI (any MCP client) |
+
+## Network
+
+```
+Discord ◀──── bot (outbound) ──┐
+Muse ── HTTPS /mcp ── Funnel ──┤  hub VM: no inbound ports in the security group
+                               │    tailnet :8700  /worker (WSS)  ◀── workers dial out
+You (tailnet) ── :8701 /ui ────┘    tailnet :8701  /ui /api /artifacts /mcp
+                                    loopback :8702 /mcp only  ◀── Funnel
+```
+
+- Only `/mcp` is public, and it needs a bearer token whose repo scope you set.
+- Workers, the UI and artifacts are reachable on the tailnet only.
+- The hub never connects to the Macs. Workers dial out to it.
+
+Tailnet ACL (Tailscale admin → Access controls), tagging the VM `tag:hub` and the Macs `tag:worker`:
+
+```json
+{
+  "tagOwners": {"tag:hub": ["autogroup:admin"], "tag:worker": ["autogroup:admin"]},
+  "acls": [
+    {"action": "accept", "src": ["tag:worker"], "dst": ["tag:hub:8700,8701"]},
+    {"action": "accept", "src": ["autogroup:member"], "dst": ["tag:hub:8701"]}
+  ]
+}
+```
+
+Merge these rules into your existing policy; this is not the whole file. Without a rule
+that lets `tag:hub` reach `tag:worker`, the hub cannot open connections to the Macs.
+
+## Install (personal, Tencent Cloud Singapore)
+
+1. **VM.** Create a Lighthouse or CVM instance in Singapore (1 vCPU / 1–2 GB is enough). Close all inbound ports in the security group except SSH from your IP, or none if you use Tailscale SSH.
+2. **Tailscale.** Install it, run `sudo tailscale up --advertise-tags=tag:hub`, and enable Funnel for the tailnet in the admin console.
+3. **Hub.** Run `git clone … && cd agent-deckhand`, then:
+   ```bash
+   scripts/hub-install.sh personal --discord-channel <channel id> --discord-users <your user id> \
+     --timezone Asia/Ho_Chi_Minh --sensitive <work repos, comma-separated>
+   ```
+   It asks once for the Discord bot token (hidden input) and installs a systemd service.
+4. **Funnel, `/mcp` only.** Run `sudo tailscale funnel --bg --set-path /mcp http://127.0.0.1:8702/mcp`.
+   Check it from outside the tailnet:
+   - `curl -i https://<vm>.<tailnet>.ts.net/mcp` returns 401;
+   - `curl -i https://<vm>.<tailnet>.ts.net/ui` must not show the hub UI.
+5. **Coordinator token.** Run `./deckhand hub token add --name muse --repos repo1,repo2`. Store the printed token in Muse's vault for the Funnel host.
+6. **Workers (each Mac).**
+   - Copy the secret: `scp vm:~/.local/share/deckhand-hub/worker.secret ~/.config/deckhand/worker.secret && chmod 600 ~/.config/deckhand/worker.secret`.
+   - Connect:
+     ```bash
+     WORKER_SECRET_FILE=~/.config/deckhand/worker.secret ./deckhand connect \
+       --url ws://<vm tailnet name>:8700/worker --worker-id mac-b --repos-root ~/code
+     ```
+   - Run it under launchd like the hub (see [INSTALL-WORKER.md](INSTALL-WORKER.md)).
+   - `--repos-root` makes every repo under that folder available (open workspace). Use `--allow-repo` for a strict list instead.
+7. **Discord.** Use a bot of its own, with the Message Content intent enabled. Mention it in the channel: `@bot workers`.
+8. **Muse.**
+   - Approve the Funnel host once.
+   - Paste [coordinator-prompt.md](coordinator-prompt.md).
+   - Add a hook that runs `scripts/coordinator-poll.py` every 5 s, with `HUB_MCP_URL=https://<vm>.<tailnet>.ts.net/mcp`.
+   - Then stop `muse-discord`: the hub bot owns Discord now.
+
+xfarm profile: run `scripts/hub-install.sh xfarm`. Everything stays on 127.0.0.1. Point the local coordinator's MCP client at `http://127.0.0.1:8701/mcp` with a token from step 5.
+
+## Using it
+
+**Discord (mention the bot)**
+
+- `run <repo> [agy|codex|claude] <prompt>`: starts now, without the coordinator. The bot answers with a live progress message.
+- `status [task]`, `cancel <task>`, `workers`, `blocked`, `digest`.
+- Anything else goes to the coordinator inbox. You get an instant "Got it (#id)". If the coordinator hasn't checked in for 10 min, the bot says so instead of leaving you guessing.
+
+**A running agent**
+
+- Each `agent.run` runs in tmux on the worker: `tmux -L deckhand attach -t dh-<task>`.
+- When the agent exits, the shell stays open so you can continue by hand.
+- If the repo is on a protected branch, the agent works on `deckhand/<task>`.
+
+**Needs attention**
+
+The hub marks a task blocked when:
+- the agent waits for input;
+- no events have arrived for 10 min;
+- the same failure repeats;
+- a guard refuses an action;
+- the agent claims "tests pass" or "build succeeded" but the exit code or the log says otherwise.
+
+You see it in Discord, in `blocked`, on the UI, and the coordinator sees it in `blocked_list`.
+
+**Schedules**
+
+The coordinator calls `schedule_add`, for example a daily digest:
+
+```json
+{"name": "morning digest", "cron": "0 8 * * *", "action": {"type": "digest", "hours": 24}}
+```
+
+Action types:
+- `run`: start an agent;
+- `delegate`: call a worker tool;
+- `inbox`: send a prompt to the coordinator, e.g. "check blockers and report";
+- `digest`.
+
+A schedule runs with the repo scope of the token that created it.
+
+**Latency**
+
+`./deckhand hub latency` shows p50/p90 for:
+- Discord ack;
+- coordinator pickup and reply;
+- task start and total time.
+
+**State**
+
+Everything is in `~/.local/share/deckhand-hub/hub.sqlite3`. A restart loses nothing: workers resume their sessions and replay missed events. Artifacts are kept for 14 days.
+
+## Coordinator contract (MCP)
+
+| Tool | Purpose |
+|---|---|
+| `inbox_peek` / `inbox_next` / `reply` | Wake-up probe; take the next message; answer it (in Discord, with a task's screenshots/videos attached) |
+| `run` | Coding agent on a repo, on a worker that has it (same as `@bot run`) |
+| `delegate` + every worker tool (`repo_read`, `android_*`, `flutter_mcp_call`, …) | Run on a worker; optional `worker_id`; waits up to 30 s, then returns a `task_id` |
+| `task_status` / `task_log` / `task_cancel` | Follow work; `task_log` shows the log tail and flags for cross-checking |
+| `blocked_list` / `task_unblock` | What needs attention; clear after handling |
+| `workers` | Who is online and what they can do. When nobody is online, say the machines are off |
+| `digest`, `schedule_add` / `schedule_list` / `schedule_remove` | Reports and recurring work |
+
+Any MCP client can coordinate. Swapping Muse for another coordinator only means giving it a token.
+
+## Mode B (on-demand hub): reserved
+
+Mode B is not built. The design keeps it possible: state is in SQLite, workers reconnect
+on their own, and nothing assumes the hub was up the whole time. Trade-offs are in
+[hub-flow.html](hub-flow.html).

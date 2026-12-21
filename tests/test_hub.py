@@ -175,6 +175,10 @@ class HubUnit(unittest.TestCase):
         self.assertTrue(r["isError"])
         self.assertEqual(json.loads(r["content"][0]["text"])["code"], 403)
         self.assertEqual(json.loads(m.call("inbox_next", {}, ALL)["content"][0]["text"]), {"empty": True})
+        self.state.store.inbox_add("discord", "hi")
+        peek = json.loads(m.call("inbox_peek", {}, ALL)["content"][0]["text"])
+        self.assertEqual(peek["waiting"], 1)
+        self.assertEqual(json.loads(m.call("inbox_next", {}, ALL)["content"][0]["text"])["text"], "hi")  # peek claimed nothing
         # delegate_agent maps to agent.run
         r = json.loads(m.call("delegate_agent", {"repo": "demo", "prompt": "x"}, ALL)["content"][0]["text"])
         self.assertEqual(self.state.store.task(r["task_id"])["kind"], "agent.run")

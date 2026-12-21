@@ -64,6 +64,19 @@ WORKER_SECRET_FILE=/run/secrets/worker_secret \
 Adding a worker machine (macOS or Ubuntu), keeping it running, and the gateway side: [`docs/INSTALL-WORKER.md`](docs/INSTALL-WORKER.md).
 End-to-end test against agent-pool's gateway: `.venv/bin/python -m unittest tests.test_gateway_e2e` (finds `../agent-pool`, or set `AGENT_POOL_BRIDGES`).
 
+## Mode 4: Hub (always-on coordinator hub)
+
+One always-on hub that every worker dials out to. It routes tasks to the worker that fits, keeps the coordinator inbox, flags blocked work, runs schedules, and runs a Discord bot (instant ack, `@bot run <repo> <prompt>`, live progress, videos). Any MCP client can coordinate (Muse, or a local AI).
+
+```sh
+scripts/hub-install.sh personal --discord-channel <id> --discord-users <id>   # on the hub VM
+./deckhand hub token add --name muse --repos repo1,repo2                     # coordinator token
+WORKER_SECRET_FILE=~/.config/deckhand/worker.secret \
+  ./deckhand connect --url ws://<hub>:8700/worker --repos-root ~/code           # on each Mac
+```
+
+Setup, network and ACL: [`docs/HUB.md`](docs/HUB.md). Design: [`docs/hub-mcp-brief.md`](docs/hub-mcp-brief.md), [`docs/hub-flow.html`](docs/hub-flow.html). Tests: `.venv/bin/python -m unittest tests.test_hub`.
+
 ---
 
 ## Local AI Agent Setup (`skills/remote-worker/SKILL.md`)

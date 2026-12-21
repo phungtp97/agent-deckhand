@@ -40,10 +40,14 @@ def cmd_init(a: argparse.Namespace) -> int:
         print(f"refusing bind {cfg.bind}: use 127.0.0.1 or a Tailscale IP", file=sys.stderr)
         return 2
     cfg.public_mcp = bool(prof["public_mcp"])
-    cfg.discord = {**(cfg.discord or {}), "enabled": bool(prof["discord"]) and bool(a.discord_channel)}
+    cfg.discord = dict(cfg.discord or {})
     if a.discord_channel:
         cfg.discord.update(channel_id=a.discord_channel, token_file=a.discord_token_file or os.path.join(cfg.data_dir, "discord.token"),
                            allowed_user_ids=[u for u in (a.discord_users or "").split(",") if u.strip()])
+    elif a.discord_users:
+        cfg.discord["allowed_user_ids"] = [u for u in a.discord_users.split(",") if u.strip()]
+    # re-running init keeps an existing Discord setup
+    cfg.discord["enabled"] = bool(prof["discord"]) and bool(cfg.discord.get("channel_id"))
     if a.timezone:
         cfg.timezone = a.timezone
     if a.public_url:

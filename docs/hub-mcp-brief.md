@@ -1,157 +1,141 @@
-# Brief: coordinator hub (Muse + Cloudflare + agent-pool)
+# Brief: coordinator hub
 
-Status: approved direction, 2026-12-21.
-- Supersedes the worker-registry part of `PROPOSAL_ALWAYS_ON_HUB.md` (section 4.1).
-- Visual walkthrough: [`hub-flow.html`](hub-flow.html).
-
-Repos: `agent-deckhand` (this repo) and `agent-pool` (sibling).
+Status:
+- 2026-12-21: approved direction; Slice 1 and the coordinator features are implemented on
+  `feat/hub`.
+- Setup guide: [HUB.md](HUB.md).
+- Diagram and trade-offs: [hub-flow.html](hub-flow.html).
+- Supersedes the earlier Cloudflare plan and the worker-registry part of `PROPOSAL_ALWAYS_ON_HUB.md`.
 
 ## Goal
 
-From Discord you ask the coordinator (Muse) for work. It reaches **every** worker through **one** fixed HTTPS domain,
-approved once in Muse. The user sees progress and videos without waiting on Muse. Muse stays reachable even when the
-Macs are off: it can still talk and plan, though nothing can run.
+From Discord, give a request and get real development work done on my own machines, without
+sitting at them: one place to see progress and videos, and a coordinator that **reports, loops
+and unblocks** so I never have to hunt for what's stuck. The same hub must run locally for
+xFarm with a local or approved AI as coordinator.
 
 ## Decisions
 
-- **Coordinator: Muse.** It runs on muse.ai's free tier with about 31B referral tokens, and training on user data is
-  turned off. Keep it provider-independent, so Hermes or a self-hosted agent can replace it.
-- **Deep engineering: Gemini/agy on the workers**, reached through `delegate_agent`. Delegated work must show up as a
-  live agy session on that Mac's canvas, not a headless run.
-- **Work (GitLab) repos never go through Muse.** The Muse-facing token is scoped to personal repos only.
-- **One worker registry: agent-pool's gateway** (PROTOCOL v1.1, Mode 3). Don't build a second one in deckhand.
-- **Hub on always-on Mac A** under launchd: agent-pool CLI state, gateway, delegate API, app and canvas.
-  It moves off the Hackintosh, which is on only when used.
-- **Cloudflare as the outer layer:**
-  - Tunnel replaces Tailscale Funnel and gives a fixed domain.
-  - Pages hosts the web UI.
-  - R2 stores artifacts.
-- **The web UI of the hub is agent-pool web** (Codex's `feat/web-ui`, TailAdmin). There is no separate hub UI, and the
-  dashboard/Activity currently in `deckhand serve` moves there. `deckhand serve` stays for standalone single-machine use.
-- **No keep-warm pings, and no paid Muse API.**
+**Building our own**
+- We build our own orchestration. Claude Code and Paradev can't drive agents from other
+  providers, and they add paid lock-in.
 
-## Verified facts (2026-12-19 PoC report, 2026-12-20 tests)
+**The hub**
+- The hub is a package inside deckhand (`hub/`), switched on by config; it is never split into its own repo.
+- Mode A (dedicated hub) is what we build. Personal profile: a small Tencent Cloud VM in
+  Singapore that is always on. xFarm profile: a local machine.
+- Mode B (on-demand hub) is held in reserve: not built now, but the design keeps it possible.
+- Everything goes through Tailscale:
+  - workers and the UI over the tailnet;
+  - Muse over Funnel, `/mcp` only;
+  - no inbound ports on the VM.
+- No Cloudflare, no R2, no TypeScript.
 
-**Muse**
-- Muse receives Discord messages through `cszach/muse-discord` running inside Muse's VM:
-  - `monitor.py` holds the gateway connection;
-  - the `mention-watch` hook polls every 5 s;
-  - a side-chat worker then wakes up.
-- Latency:
-  - about 1 min when warm and about 4 min when cold;
-  - after a VM recycle, about 14 min: `monitor.py` dies, the watchdog runs every 10 min, and the lease lasts 10 min.
-- Muse's vault only injects secrets into HTTPS requests to registered hosts. The Discord gateway therefore needs the raw
-  token on disk in the VM.
-- One Discord app and token is shared by muse-discord, the Activity and the stopped `!rw` bot.
-  A second gateway connection on the same token conflicts.
-- Muse's MCP timeout is 45 s **per tool call**. Heavy tools already return a `task_id`.
-- Muse's "Always allow this site" approval is per hostname.
+**The coordinator**
+- The coordinator is swappable behind one MCP contract. Muse fills the role for now.
+- Its job is to report, loop and unblock; it is not the only way in.
+- A direct path skips it: `@bot run <repo> [agent] <prompt>`, and the coordinator can use the
+  same `run` tool.
+
+**Security**
+- Workers stay authoritative: repo allowlist, no writes to `main`, no prod keys, secrets
+  scrubbed from the agent environment.
+- The hub adds token repo scopes and a sensitive-repo list on top of that.
+- Work repos never go through Muse.
+
+## What was built (feat/hub)
+
+**Hub** (`hub/`)
+- State lives in SQLite, so a restart loses nothing.
+- It speaks the PROTOCOL v1.1 worker gateway (compatible with agent-pool's).
+- It routes each task to a worker that has the capability, and when none fits it gives a clear error listing who is online.
+- The coordinator inbox gives each claimed message a lease.
+- It marks tasks blocked when they:
+  - wait for input;
+  - stall;
+  - fail the same way again;
+  - hit a guard refusal.
+- It cross-checks what agents claim against exit codes and test evidence.
+- A cron scheduler and a digest run in the hub's timezone.
+- The Discord bot:
+  - acknowledges every message at once;
+  - offers the direct `run`;
+  - keeps a live progress message per task and posts the artifacts when it ends;
+  - alerts on blocked tasks;
+  - tells you when the coordinator hasn't picked up a message.
+- Artifacts are uploaded to the hub and served with HTTP Range.
+- There is a tailnet-only status page.
+- Each step's latency is measured.
+- CLI: `deckhand hub init|token|start|status|latency`.
+
+**Worker**
+- `tool.call` runs any worker tool, through a dispatcher shared with `serve`.
+- `agent.run` runs agy, codex or claude in a tmux session per task. Its log streams to the hub,
+  and the agent gets its own branch when the repo is on a protected one.
+- The worker uploads artifacts to the hub and reports its capabilities (agents, Android
+  devices, Flutter, repos).
+- Fixed: after a reconnect, live events could overtake the replay and get dropped.
+
+**Ops and docs**
+- `scripts/hub-install.sh` (systemd or launchd) and `scripts/coordinator-poll.py` (wake-up
+  probe for Muse's hook).
+- `docs/coordinator-prompt.md`.
+
+**Tests**: `tests/test_hub.py`, unit and e2e with real workers:
+- an agent run with a fake agent;
+- a worker guard refusing a write;
+- a hub restart mid-task that loses nothing;
+- an artifact upload with Range;
+- MCP over HTTP with token scope.
+
+The full suite passes (61 tests).
+
+## Verified facts this rests on (PoC report 2026-12-19, tests 2026-12-20)
+
+**Muse latency.** About 1 min warm, about 4 min cold, and about 14 min after a VM recycle
+(`monitor.py` dies, and the watchdog runs every 10 min).
+
+**Muse limits**
+- The MCP timeout is 45 s per call, so hub tools wait 30 s and then return a `task_id`.
+- The vault only injects secrets into HTTPS calls to registered hosts.
+- A second gateway connection on the same Discord token conflicts, so the hub needs **its own bot**.
 
 **Machines**
-- `agy-devbox-01` auto-pauses (no heartbeat for 140 h), so it can't host anything always-on.
-- Funnel, `serve` and the Android phone (ADB Wi-Fi) are all on the Hackintosh. `serve` runs as a background task of an
-  agent session, with no launchd.
+- `agy-devbox-01` auto-pauses, so it is a worker on demand, never a host.
 
-**Gateway and connector**
-- Gateway ↔ worker works: auth, delegate, progress, cancel, and replay after an outage (`tests/test_gateway_e2e.py`, 7/7).
-- Restarting the gateway loses in-flight tasks, because its state is in memory (`test_gateway_restart_loses_state`).
-- With no `worker_id`, the delegate API picks an arbitrary worker (`next(iter(sessions))`).
-- Delegate kinds don't cover serve's 21 tools: `mcp.call` reaches the 16-tool Flutter MCP only.
-- `delegate_mcp.py` is stdio-only, and `delegate_agent` has never run live.
+## Still to do
 
-## Target architecture
+**You** (see [HUB.md](HUB.md))
+- Create the Tencent VM, Tailscale, Funnel and the ACL.
+- Create the second Discord app.
+- Store the hub token in Muse's vault.
+- Paste the prompt, and add the hook that runs `coordinator-poll.py`.
+- Stop `muse-discord`.
 
-```
-Cloudflare (always on)                                   Mac A (hub, launchd)
-  Pages  : web UI + Activity                              agent-pool CLI state · app · canvas
-  Worker : /interactions · /mcp · inbox   ──Tunnel──▶     deckhand hub-mcp → delegate API → gateway
-  R2     : screenshots, MP4                                        ▲ WSS (tailnet)
-Muse VM  ──/mcp (bearer from vault)──▶ Worker             workers: Mac B · Hackintosh (phone) · agy VM (on demand)
-You      ──Discord / Activity / browser──▶ Cloudflare
-```
+**To verify live**
+- Muse hooks survive a VM recycle. If they do, the worst case drops from about 14 min to about 4 min.
+- Funnel `--set-path /mcp` forwards exactly `/mcp`.
+- The 2048 scenario end to end.
 
-**Auth: one method per route.**
+**agent-pool** (after Codex finishes TailAdmin)
+- Show remote runs from the hub.
+- Show `agent.run` tmux sessions as canvas tiles. Today the canvas only opens sessions for
+  GitLab issues, i.e. work repos.
+- Drop its own gateway once the hub runs.
 
-| Route | Who uses it | Auth |
-|---|---|---|
-| `/ui` | Browser | Cloudflare Access (Google) |
-| Activity | Inside Discord | Discord OAuth plus the user-ID allowlist. Access would break the Activity iframe |
-| `/mcp` | Muse | Bearer token, per-token repo scope |
-| `/interactions` | Discord | ed25519 signature |
-| `/worker` | Workers | Tailnet only |
-| Delegate API | Hub | Loopback only |
-
-**Failure behaviour (target).**
-- *Mac A off:* the inbox, the instant acknowledgement, the UI and old videos all still work. Tool calls answer
-  "control plane offline" right away.
-- *Mac A off, Mac B on:* Mac B can't take remote work, because the gateway is on Mac A. agy can still be used directly
-  on Mac B's canvas.
-- *Both Macs off:* Muse can still talk and plan.
-
-## Work items
-
-**Phase 1 · deckhand** (start now; doesn't touch agent-pool)
-1. Add a connector task kind `tool.call {name, arguments}` that runs serve's `_call_mcp_tool` dispatcher on the worker,
-   so all 21 tools work over Mode 3.
-   - Move the dispatcher into a shared module; don't copy it.
-   - Worker-side guards stay authoritative.
-2. Include `worker_health` (SDKs, Android devices, coding agents, free RAM) in the `register` capabilities.
-3. Add `deckhand hub-mcp`: a Streamable HTTP MCP with the same 21 tool schemas.
-   - Each tool takes an optional `worker_id`.
-   - Calls are forwarded to the delegate API, and slow work returns a `task_id` with `task_status`.
-   - Per-token repo scope.
-   - Add `discord_inbox` and `discord_reply` tools for Phase 4.
-4. Tests: run `tool.call repo_read` through the gateway; `repo_write` on `main` must be refused end to end.
-
-**Phase 2 · agent-pool** (after Codex finishes TailAdmin on `feat/web-ui`)
-1. Add `tool.call` to `ALLOWED_DELEGATE_KINDS`, keeping the `remote.allowed_repos` check.
-2. Persist gateway state: sessions with `last_seq`, delegate tasks and the outbox. Then invert
-   `test_gateway_restart_loses_state`.
-3. Pick workers by capability, and return a clear error listing who is online when nothing fits.
-4. Route `delegate_agent` to `agent-pool start --agent gemini`, so delegated work is a live, visible agy session.
-5. Add web UI pages: **Workers** (online state, capability), **Tasks** (progress, live log, cancel), **Artifacts**,
-   **Coordinator** (inbox, whether Muse is awake). Canvas stays app-only.
-
-**Phase 3 · Cloudflare, Python only**
-1. Move the hub from the Hackintosh to Mac A, with a launchd plist and one start command.
-2. Set up a Cloudflare Tunnel and fixed domain; re-approve the new hostname in Muse once.
-3. Pages hosts the web UI, with Access on `/ui` and Discord OAuth for the Activity.
-4. R2 for artifacts:
-   - the hub issues presigned PUT URLs (R2 is S3-compatible, so Python works);
-   - workers upload directly;
-   - set a TTL and serve with Range.
-5. **Hybrid meanwhile:** keep `muse-discord`, and add a second Discord app for the hub. The hub bot posts progress and
-   videos, gives fast commands, and watches Muse's presence: it says when Muse is asleep and re-pings queued messages
-   when Muse comes back.
-
-**Phase 4 · thin Worker (optional; decide after measuring Mac A downtime)**
-1. Write a few hundred lines of TS:
-   - Discord `/interactions`: slash commands such as `/ask`, `/status` and `/cancel`, with an instant acknowledgement;
-   - an inbox (D1 or a Durable Object) for Muse;
-   - `/mcp` forwarded to Mac A through the Tunnel.
-2. Muse polls `discord_inbox` and replies with `discord_reply`. Retire `muse-discord` and the extra bot: one app,
-   and no Discord token in Muse's VM.
-
-**Hardening**
-- Put Muse's coordinator prompt (now only in Muse's `MEMORY.md`) and the muse-discord patches in the repo, without
-  secrets.
-- Add a Muse rule: if the hub is unreachable, say "machines are off". No retry loops.
-- Set an explicit `ALLOWED_REPOS`: the Muse-facing serve currently runs in open workspace mode
-  (only demo repos today).
-- Token rotation: the owner accepted the shared Discord token risk, so it is not required.
+**Later**
+- The hub wakes worker VMs on demand.
+- Mode B, if it is ever needed.
 
 ## Acceptance
 
-Run the 2048 scenario from Discord through the hub with two workers: Mac B, and the Hackintosh with the phone.
-1. One domain.
-2. Android steps go to the Hackintosh automatically.
-3. `delegate_agent` runs live as a visible agy session.
-4. Turn the Hackintosh off: the UI shows it offline, and the Mac B jobs continue.
-5. Restart the gateway mid-task: nothing is lost.
-6. A sensitive repo requested with the Muse token gets 403.
+**Slice 1**
+- `@bot run` starts an agent on Mac B within seconds.
+- A hub restart mid-task loses nothing (covered by tests).
+- A sensitive repo gets 403 (covered by tests).
 
-## Open decisions
-
-1. `/ask` slash command instead of @mention. Needed for Phase 4.
-2. A small TypeScript Worker, or stay hybrid?
-3. Measure Mac A downtime for a few weeks before deciding Phase 4.
+**Slice 2**
+- The 2048 scenario via Muse.
+- A forced stall shows up as blocked and reaches you with a clear question.
+- A false "tests pass" claim gets flagged (covered by tests).
+- The daily digest arrives.
