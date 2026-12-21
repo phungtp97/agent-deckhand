@@ -32,8 +32,8 @@ POLL_SCRIPT = os.path.join(ROOT, "scripts", "coordinator-poll.py")
 _WID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9._/:@-]{1,200}$")
-# View Channel, Send Messages, Embed Links, Attach Files, Read Message History: all the hub bot uses.
-DISCORD_PERMISSIONS = 1024 | 2048 | 16384 | 32768 | 65536
+# Add Reactions, View Channel, Send Messages, Embed Links, Attach Files, Read Message History: all the hub bot uses.
+DISCORD_PERMISSIONS = 64 | 1024 | 2048 | 16384 | 32768 | 65536
 
 
 class SetupError(ValueError):
@@ -238,6 +238,18 @@ class Setup:
         self._save(change)
         return {"name": name, "repos": repos}
 
+    def instructions(self, name: str) -> dict[str, Any]:
+        """What to send an existing coordinator so it uses the hub's current prompt (no new token)."""
+        prompt = coordinator_prompt()
+        url = prompt_url()
+        update = ("Replace your saved deckhand hub instructions with the version below. Download it, read it fully, and save it as "
+                  "your standing instructions for this project (the part after the first line that is only \"---\"):\n" + url +
+                  "\nThen list the hub's tools again and tell me in two lines what changed for you.") if url else (
+                  "Replace your saved deckhand hub instructions with these, and save them as your standing instructions for this project:\n\n"
+                  + prompt)
+        return {"name": name, "version": self.hub.state.version, "update_message": update, "prompt": prompt,
+                "steps": [x for x in coordinator_steps(self.mcp_url(), poll_script_url()) if x["title"] != "Connect to the hub"]}
+
     def remove_token(self, name: str) -> dict[str, Any]:
         self._save(lambda c: setattr(c, "tokens", [t for t in c.tokens if t.get("name") != name]))
         return {"removed": name}
@@ -329,20 +341,32 @@ def invite_url(app_id: str) -> str:
     return f"https://discord.com/oauth2/authorize?client_id={app_id}&scope=bot&permissions={DISCORD_PERMISSIONS}"
 
 
-def poll_script_url() -> str:
-    """A raw GitHub link to coordinator-poll.py pinned to the commit the hub runs, when origin is on GitHub."""
+def _raw_github(path: str) -> str:
+    """A raw GitHub link to `path` pinned to the last commit that changed it, when origin is on GitHub."""
     origin = _git("remote", "get-url", "origin")
     m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$", origin)
-    sha_ = _git("log", "-1", "--format=%H", "--", "scripts/coordinator-poll.py")
-    if not m or not sha_:
-        return ""
-    return f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}/{sha_}/scripts/coordinator-poll.py"
+    sha_ = _git("log", "-1", "--format=%H", "--", path)
+    return f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}/{sha_}/{path}" if m and sha_ else ""
+
+
+def prompt_url() -> str:
+    return _raw_github("docs/coordinator-prompt.md")
+
+
+def poll_script_url() -> str:
+    return _raw_github("scripts/coordinator-poll.py")
 
 
 CLEAN_MESSAGE = """Before we set things up again, clean out everything you have for deckhand, the deckhand hub or Discord. Nothing else.
 1. List first: hooks, scheduled jobs and background processes (for example monitor.py, watchdog, mention-watch, side-chat workers, coordinator-poll.py); MCP servers whose URL contains "deckhand", "/mcp" on a *.ts.net host, or that you added for my Macs; vault secrets for those hosts; Discord bot tokens or files (for example ~/.config/muse-discord/); downloaded deckhand scripts; and saved instructions about deckhand, the hub or Discord.
 2. Stop and delete all of them. Do not touch anything unrelated to deckhand or Discord.
 3. Show me what you removed, then confirm nothing from that list is still running or stored, and that you hold no Discord token."""
+
+
+SUMMARY_MESSAGE = """Keep our conversation context on the hub, because each wake-up may start a fresh session:
+1. Every message from inbox_next comes with `summary` (what you saved last time), `recent` (the last few messages in that channel with your replies) and `replying_to` (the Discord message I answered, with its task_id when there is one). Read all three before you answer, and resolve "it", "that task" or "continue" from them.
+2. When something durable changes (a new goal, a decision, a task started or finished, something waiting on me), pass `summary` in that reply: the whole updated summary, at most 1500 characters, short bullets such as "Goal: …", "Decided: …", "Open: t-xxxx (repo, what)", "Waiting on me: …".
+3. Drop items that are done and older than a day. Never put tokens, keys or passwords in it. Don't update it for small talk."""
 
 
 def coordinator_steps(mcp_url: str, script_url: str) -> list[dict[str, str]]:
@@ -360,11 +384,14 @@ def coordinator_steps(mcp_url: str, script_url: str) -> list[dict[str, str]]:
         {"title": "Give it its instructions", "note": "After this you can close this page: the token is in its vault.",
          "text": "From now on, follow these instructions whenever you work with the deckhand hub. Save them as your standing instructions for this project:\n\n"
                  + coordinator_prompt()},
+        {"title": "Remember the conversation (optional)",
+         "note": "Each wake-up may be a fresh session. With this it keeps a short summary per channel on the hub and reads it back with every message.",
+         "text": SUMMARY_MESSAGE},
         {"title": "Wake it up when there is work", "note": "Without this it only acts when you open it yourself.",
          "text": f"Set up a wake-up hook:\n1. {fetch}\n2. Run it every 5 seconds with HUB_MCP_URL={mcp_url}. Do not set HUB_TOKEN: the vault adds the Authorization header.\n"
                  "3. Exit code 0 means work is waiting: start a session that follows my deckhand instructions, beginning with inbox_next. "
                  "Exit 1 means nothing to do. Exit 2 means the hub is unreachable: tell me once, don't loop."},
-        {"title": "Try it", "discord": "1", "note": "The bot answers \"Got it (#id)\" at once; the coordinator replies under it, usually within a minute.",
+        {"title": "Try it", "discord": "1", "note": "Your message gets 🔜 at once, then 👀 when the coordinator picks it up; its reply comes under your message, usually within a minute.",
          "text": "@bot which workers are online?"},
     ]
 

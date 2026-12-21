@@ -444,6 +444,22 @@ class DiscordRestClient:
             extra_secrets=self.extra_secrets,
         )
 
+    def react(self, channel_id: str, message_id: str, emoji: str, add: bool = True) -> dict:
+        """Add (or remove) the bot's own reaction on a message."""
+        from urllib.parse import quote
+
+        url = f"{self.api_base}/channels/{channel_id}/messages/{message_id}/reactions/{quote(emoji)}/@me"
+        headers = {**self._auth_headers(), "Content-Length": "0"}
+        req = urllib.request.Request(url, data=b"" if add else None, headers=headers, method="PUT" if add else "DELETE")
+        ctx = build_ssl_context() if url.startswith("https://") else None
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s, context=ctx) as resp:
+                return {"ok": True, "status": resp.status}
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace").strip()
+            e.close()
+            raise RuntimeError(f"Discord HTTP {e.code}: {_safe(err_body[:300], self.extra_secrets)}") from None
+
     def pin_message(self, channel_id: str, message_id: str) -> dict:
         url = f"{self.api_base}/channels/{channel_id}/pins/{message_id}"
         headers = {**self._auth_headers(), "Content-Length": "0"}

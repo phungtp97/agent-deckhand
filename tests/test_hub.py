@@ -243,6 +243,13 @@ class FakeRest:
         self.responses.append((rtype, data or {}))
         return {}
 
+    def react(self, ch, mid, emoji, add=True):
+        self.reactions = getattr(self, "reactions", [])
+        self.reactions.append((ch, mid, emoji, add))
+        if getattr(self, "no_react", False):
+            raise RuntimeError("Discord HTTP 403: Missing Permissions")
+        return {"ok": True}
+
 
 class BotUnit(unittest.TestCase):
     def setUp(self):
@@ -286,12 +293,56 @@ class BotUnit(unittest.TestCase):
 
     def test_inbox_ack_and_nudge(self):
         out = self.bot.handle_message(self.msg("please make the 2048 demo"))
-        self.assertIn("queued for the coordinator", out)
-        self.assertIn("No coordinator has connected yet", out)
+        self.assertEqual(out["__react"], "🔜")
+        self.assertIn("No coordinator has connected yet", out["__note"])
+        self.assertIn("queued for the coordinator", out["__fallback"])
         self.assertIsNone(self.bot.handle_message(self.msg("hi", author="stranger")))
         self.state.store.x("UPDATE inbox SET created_at=?", (time.time() - 700,))
         self.assertEqual(self.bot.nudge_check(), 1)
         self.assertEqual(self.bot.nudge_check(), 0)
+
+    def test_conversation_context(self):
+        m = HubMcp(self.state, self.bot)
+        self.state.store.meta_set("coordinator_last_poll", str(time.time()))
+        self.bot.handle_message(self.msg("build the todo app"))
+        first = json.loads(m.call("inbox_next", {}, ALL)["content"][0]["text"])
+        self.assertEqual((first["summary"], first["recent"], first["replying_to"]), ("", [], None))
+        r = m.call("reply", {"text": "started t-0123abcd45", "inbox_id": first["inbox_id"],
+                             "summary": "- Goal: todo app\n- Open: t-0123abcd45 (demo)"}, ALL)
+        self.assertFalse(r.get("isError"), r)
+        # the user answers the bot's report in Discord
+        ref = {"id": "R1", "author": {"id": "BOT"}, "content": "📝 Report t-0123abcd45: 2 tests failed"}
+        self.bot.handle_message({**self.msg("fix this"), "id": "M2", "referenced_message": ref})
+        nxt = json.loads(m.call("inbox_next", {}, ALL)["content"][0]["text"])
+        self.assertIn("Goal: todo app", nxt["summary"])
+        self.assertEqual(nxt["recent"][0]["text"], "build the todo app")
+        self.assertEqual(nxt["recent"][0]["your_reply"], "started t-0123abcd45")
+        self.assertEqual(nxt["replying_to"]["task_id"], "t-0123abcd45")
+        self.assertEqual(nxt["replying_to"]["from"], "hub bot")
+        # secrets and walls of text are refused, an empty summary clears it
+        self.assertTrue(m.call("reply", {"text": "x", "inbox_id": nxt["inbox_id"], "summary": "token dhk_" + "a" * 30}, ALL).get("isError"))
+        self.assertTrue(m.call("reply", {"text": "x", "inbox_id": nxt["inbox_id"], "summary": "a" * 1600}, ALL).get("isError"))
+        m.call("reply", {"text": "ok", "inbox_id": nxt["inbox_id"], "summary": ""}, ALL)
+        self.assertIsNone(self.state.store.context_get("C1"))
+
+    def test_inbox_reactions(self):
+        import asyncio as aio
+
+        self.state.store.meta_set("coordinator_last_poll", str(time.time()))  # a coordinator is around: no words, only 🔜
+        aio.run(self.bot._on_message(self.msg("make the 2048 demo")))
+        self.assertEqual(self.rest.reactions[-1], ("C1", "M1", "🔜", True))
+        self.assertEqual(self.rest.sent, [])
+        m = HubMcp(self.state, self.bot)
+        m.call("inbox_next", {}, ALL)
+        for _ in range(50):  # the swap runs in a thread
+            if len(self.rest.reactions) >= 3:
+                break
+            time.sleep(0.02)
+        self.assertEqual(self.rest.reactions[1:], [("C1", "M1", "👀", True), ("C1", "M1", "🔜", False)])
+        # no Add Reactions permission: the old words instead
+        self.rest.no_react = True
+        aio.run(self.bot._on_message({**self.msg("again"), "id": "M2"}))
+        self.assertIn("Got it", self.rest.sent[-1][1]["content"])
 
     def test_run_direct_and_progress(self):
         online(self.state, "w1")
@@ -731,13 +782,19 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         tok = json.loads(raw)
         self.assertTrue(tok["token"].startswith("dhk_"))
         self.assertIn("inbox_next", tok["prompt"])
-        self.assertEqual([x["title"] for x in tok["steps"]][:4], ["Start clean", "Connect to the hub", "Give it its instructions", "Wake it up when there is work"])
+        self.assertEqual([x["title"] for x in tok["steps"]][:5], ["Start clean", "Connect to the hub", "Give it its instructions",
+                                                                 "Remember the conversation (optional)", "Wake it up when there is work"])
         self.assertIn(tok["mcp_url"], tok["steps"][1]["text"])
         self.assertNotIn(tok["token"], json.dumps(tok["steps"]))  # the token never goes into a chat message
         st, _, raw = await asyncio.to_thread(call, "GET", "/api/setup/state", None, cookie)
         self.assertFalse(json.loads(raw)["discord"]["token_set"])
         self.assertEqual(await asyncio.to_thread(rpc, tok["token"]), 200)
         self.assertEqual(await asyncio.to_thread(rpc, self.token), 200)  # existing tokens kept
+        st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/instructions", {"name": "coord"}, cookie)
+        ins = json.loads(raw)
+        self.assertIn("deckhand hub instructions", ins["update_message"])
+        self.assertIn("inbox_next", ins["prompt"])
+        self.assertNotIn("dhk_", raw.decode())  # no token on this screen
         # changing its repos keeps the token; creating it again is refused
         st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/token", {"name": "coord", "repos": ["demo2"]}, cookie)
         self.assertEqual(st, 400)

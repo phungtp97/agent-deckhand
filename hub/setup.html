@@ -228,6 +228,7 @@ async function load() {
     tk.append(el("div", { class: "item" },
       el("div", {}, el("div", { class: "name" }, `🔑 ${t.name}`), el("div", { class: "meta" }, `repos: ${t.repos.join(", ")}`)),
       el("div", { class: "row" },
+      el("button", { onclick: () => showInstructions(t.name) }, "📄 Instructions"),
       el("button", { onclick: () => { $("tname").value = t.name; syncTokenForm(); $("tname").scrollIntoView({ behavior: "smooth", block: "center" }); } }, "✏️ Repos"),
       el("button", { class: "danger", onclick: async () => {
         if (!confirm(`Revoke the token '${t.name}'? The coordinator using it gets 401 from now on.`)) return;
@@ -256,6 +257,28 @@ function syncTokenForm() {
   $("extra-repos").value = t.repos.filter((r) => !known.has(r)).join(", ");
 }
 $("tname").addEventListener("input", syncTokenForm);
+
+// Current instructions for an existing coordinator: no new token, nothing secret on screen.
+async function showInstructions(name) {
+  $("token-err").textContent = "";
+  try {
+    const r = await api("/api/setup/instructions", { name });
+    const out = $("token-out");
+    out.replaceChildren(
+      el("div", { class: "name" }, `📄 ${r.name} · instructions on ${r.version}`),
+      el("p", { class: "meta", style: "margin:2px 0" }, "To bring it up to date, send it this one message. Its token stays the same."),
+      copyBlock(r.update_message, "Send this message to the coordinator:"),
+      el("details", { style: "margin-top:10px" }, el("summary", {}, "Full instructions (for a client that takes a system prompt)"),
+        copyBlock(r.prompt, "Instructions")),
+      el("details", { style: "margin-top:10px" }, el("summary", {}, "Set-up messages again (clean, instructions, wake-up hook, test)"),
+        ...r.steps.map((st) => el("div", { style: "margin-top:10px" }, el("div", { class: "name" }, st.title),
+          el("p", { class: "meta", style: "margin:2px 0" }, st.note),
+          copyBlock(st.text, st.discord ? "Type in Discord:" : "Send this message to the coordinator:")))),
+    );
+    out.classList.remove("hidden");
+    out.scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (e) { $("token-err").textContent = e.message; }
+}
 
 document.querySelectorAll("input[name=scope]").forEach((r) => r.addEventListener("change", () => {
   const root = document.querySelector("input[name=scope]:checked").value === "root";
@@ -335,7 +358,7 @@ $("invite-btn").addEventListener("click", async () => {
     $("discord-out").replaceChildren(
       r.message_content_intent ? "" : el("p", { class: "bad" }, "❌ Message Content Intent is off: turn it on in the Bot tab, or the bot cannot read your messages."),
       el("p", {}, `Bot: ${r.name} · `, el("a", { href: r.invite_url, target: "_blank", rel: "noopener" }, "➕ Add it to a server")),
-      el("p", { class: "meta" }, "It asks only for: view channel, send messages, embed links, attach files, read message history."));
+      el("p", { class: "meta" }, "It asks only for: view channel, send messages, add reactions, embed links, attach files, read message history."));
   } catch (e) { $("discord-err").textContent = e.message; }
 });
 

@@ -116,7 +116,7 @@ A coordinator reads your plain-language messages (`@bot build X on whichever Mac
    1. **Connect to the hub.** When it asks for the token (Secure Entry or its secret vault), paste the token there. Never paste it in a chat or in Discord.
    2. **Give it its instructions.** After this you can close the page.
    3. **Wake it up when there is work** (a hook that checks the hub every 5 seconds).
-   4. **Try it:** `@bot which workers are online?`. The bot answers "Got it (#id)" at once, and the coordinator replies under it.
+   4. **Try it:** `@bot which workers are online?`. The bot reacts 🔜 at once (queued); it turns into 👀 when the coordinator picks it up, and the reply comes under your message.
 3. Other MCP clients (Claude Code, Cursor, a local agent): use the URL and token as a bearer header, and the instructions as their system prompt.
 
 Later: **✏️ Repos** changes what it may reach and keeps the token. **Revoke** cuts it off at once.

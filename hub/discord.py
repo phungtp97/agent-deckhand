@@ -26,6 +26,23 @@ from hub.core import HubState, NoWorker, PolicyError
 from hub.mcp import Notifier
 from hub.scheduler import digest, digest_text
 
+TASK_ID_RE = re.compile(r"\bt-[0-9a-f]{6,16}\b")
+
+
+def _reply_to(ref: dict[str, Any] | None, me: str) -> str:
+    """The message a user replied to, as JSON for the coordinator: who wrote it, its text, the task it is about."""
+    if not isinstance(ref, dict):
+        return ""
+    a = ref.get("author") or {}
+    text = str(ref.get("content") or "")
+    for e in ref.get("embeds") or []:
+        text += "\n" + str(e.get("title") or "") + "\n" + str(e.get("description") or "")
+    m = TASK_ID_RE.search(text) or TASK_ID_RE.search(json.dumps(ref.get("components") or []))
+    return json.dumps({"from": "hub bot" if str(a.get("id")) == me else str(a.get("global_name") or a.get("username") or ""),
+                       "text": text.strip()[:800], "task_id": m.group(0) if m else ""}, ensure_ascii=False)
+
+
+QUEUED, SEEN = "🔜", "👀"  # reactions on a message for the coordinator: queued, then picked up
 GATEWAY_INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15)  # GUILDS, GUILD_MESSAGES, DIRECT_MESSAGES, MESSAGE_CONTENT
 AGENTS = ("agy", "codex", "claude")
 MAX_ATTACH = 10 * 2**20  # Discord's default upload limit
@@ -300,14 +317,30 @@ class DiscordHubBot(Notifier):
             return self._update(c["arg"].lower() == "check", ch, mid)
         # coordinator inbox
         iid = self.hub.store.inbox_add("discord", c["text"], channel_id=ch, message_id=mid, author_id=str(author.get("id", "")),
-                                       author_name=str(author.get("global_name") or author.get("username") or ""))
+                                       author_name=str(author.get("global_name") or author.get("username") or ""),
+                                       reply_to=_reply_to(msg.get("referenced_message"), self.me))
         last = float(self.hub.store.meta_get("coordinator_last_poll", "0") or 0)
         note = ""
         if not last:
-            note = " No coordinator has connected yet."
+            note = "No coordinator has connected yet."
         elif time.time() - last > self.nudge_after_s:
-            note = f" The coordinator last checked {_ago(last)} ago; it may be asleep. Your message stays in the inbox."
-        return f"📨 Got it (#{iid}), queued for the coordinator.{note}"
+            note = f"The coordinator last checked {_ago(last)} ago; it may be asleep. Your message stays in the inbox."
+        # 🔜 on your message = queued for the coordinator; it turns into 👀 when the coordinator picks it up.
+        return {"__react": QUEUED, "__note": note, "__fallback": f"📨 Got it (#{iid}), queued for the coordinator. {note}".strip()}
+
+    def claimed(self, row: dict[str, Any]) -> None:
+        """The coordinator took an inbox message: 🔜 → 👀 on the original message."""
+        ch, mid = row.get("channel_id"), row.get("message_id")
+        if row.get("source") != "discord" or not ch or not mid:
+            return
+
+        def swap():
+            try:
+                self.rest.react(ch, mid, SEEN)
+                self.rest.react(ch, mid, QUEUED, add=False)
+            except Exception as e:
+                print(json.dumps({"event": "discord_react_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
+        threading.Thread(target=swap, daemon=True).start()
 
     def _update(self, only_check: bool, ch: str, mid: str) -> str:
         from hub import selfupdate
@@ -492,6 +525,17 @@ class DiscordHubBot(Notifier):
     async def _on_message(self, msg: dict[str, Any]) -> None:
         try:
             out = await asyncio.to_thread(self.handle_message, msg)
+            if isinstance(out, dict) and "__react" in out:
+                ch, mid = str(msg.get("channel_id")), str(msg.get("id"))
+                try:
+                    await asyncio.to_thread(self.rest.react, ch, mid, out["__react"])
+                    out = out["__note"] or None  # a reaction says it all, unless there is a warning to add
+                except Exception:
+                    out = out["__fallback"]  # no Add Reactions permission: answer in words
+                if not out:
+                    sent_at = _discord_ts(msg.get("timestamp"))
+                    if sent_at:
+                        await asyncio.to_thread(self.hub.store.latency, "discord_ack_s", time.time() - sent_at, mid)
             if out:
                 body = dict(out) if isinstance(out, dict) else {"content": out[:1990], "allowed_mentions": {"parse": []}}
                 body["message_reference"] = {"message_id": str(msg.get("id")), "fail_if_not_exists": False}

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import time
 import uuid
 from typing import Any, Callable
@@ -23,6 +24,7 @@ from hub.core import HubState, NoWorker, PolicyError, public_task
 from hub.store import TERMINAL
 from worker.tools import MCP_TOOLS as WORKER_TOOLS
 
+SECRET_RE = re.compile(r"dh[ksj]_[A-Za-z0-9_-]{16,}|[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|-----BEGIN [A-Z ]*PRIVATE KEY")
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SKIP_WORKER_TOOLS = {"task_status", "dashboard_view"}  # the hub has its own task_status
 
@@ -32,7 +34,10 @@ HUB_TOOLS: list[dict[str, Any]] = [
     {
         "name": "inbox_next",
         "description": "Take the oldest unanswered message for the coordinator (Discord mentions, scheduled prompts). "
-        "Returns {empty:true} when there is nothing. A message you don't reply to comes back after the lease.",
+        "Returns {empty:true} when there is nothing. A message you don't reply to comes back after the lease. "
+        "Context comes with it: `summary` (the conversation summary you saved last time with reply(summary=...)), "
+        "`recent` (the last few messages in this channel with your replies) and `replying_to` (the message the user "
+        "answered in Discord, with its task_id when it is about a task). Read them before answering.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -51,6 +56,12 @@ HUB_TOOLS: list[dict[str, Any]] = [
                 "text": {"type": "string"},
                 "inbox_id": {"type": "integer"},
                 "attach_task_artifacts": {"type": "string", "description": "task_id whose artifacts to attach"},
+                "summary": {
+                    "type": "string", "maxLength": 1500,
+                    "description": "Optional. Replace the saved summary of this conversation (per channel; empty string clears it). "
+                    "You get it back with the next message. Short bullets: what the user wants, decisions, open task ids, what waits on "
+                    "the user. Update it when something durable changes; never put secrets in it.",
+                },
                 "show": {
                     "type": "array", "maxItems": 3, "items": {"type": "string"},
                     "description": "Up to 3 interactive cards from the control panel, posted under the text, with live buttons: "
@@ -182,6 +193,9 @@ class Notifier:
     def showable(self, spec: str) -> bool:
         return False
 
+    def claimed(self, row: dict[str, Any]) -> None:
+        """An inbox message was taken by the coordinator (the bot marks it 👀)."""
+
 
 def text_result(data: Any, is_error: bool = False) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, default=str)}], "isError": is_error}
@@ -249,6 +263,16 @@ class HubMcp:
             row = st.inbox_claim(p.name, hub.cfg.inbox_lease_s)
             if not row:
                 return {"empty": True}
+            if not row.get("claimed_before"):
+                try:
+                    self.notifier.claimed(row)
+                except Exception:
+                    pass
+            ctx = st.context_get(row.get("channel_id") or "")
+            try:
+                replying_to = json.loads(row.get("reply_to") or "null")
+            except ValueError:
+                replying_to = None
             return {
                 "inbox_id": row["id"],
                 "from": row["author_name"] or row["author_id"],
@@ -256,6 +280,9 @@ class HubMcp:
                 "text": row["content"],
                 "received_at": row["created_at"],
                 "waiting_s": round(time.time() - row["created_at"]),
+                "summary": ctx["summary"] if ctx else "",
+                "recent": st.recent_turns(row.get("channel_id") or "", row["id"]),
+                "replying_to": replying_to,
             }
         if name == "inbox_peek":
             prev_peek = float(st.meta_get(f"last_peek:{p.name}", "0") or 0)
@@ -280,7 +307,16 @@ class HubMcp:
             if bad and type(self.notifier) is not Notifier:
                 raise ValueError(f"show: unknown card {bad} (task:<id> and worker:<id> must exist); allowed: "
                                  "task:<task_id>, worker:<worker_id>, workers, tasks, blocked, run, control")
+            summary = a.get("summary")
+            if summary is not None:
+                summary = str(summary).strip()
+                if len(summary) > 1500:
+                    raise ValueError("summary: at most 1500 characters; keep it to short bullets")
+                if SECRET_RE.search(summary):
+                    raise ValueError("summary: looks like it contains a token or key; never store secrets in it")
             out = self.notifier.reply(inbox, str(a["text"]), files, show)
+            if summary is not None:
+                st.context_set((inbox or {}).get("channel_id") or "", summary, p.name)
             st.add_event(None, None, "reply", {"inbox_id": a.get("inbox_id"), "text": str(a["text"])[:4000], "by": p.name})
             if inbox:
                 st.x("UPDATE inbox SET replied_at=? WHERE id=?", (time.time(), inbox["id"]))

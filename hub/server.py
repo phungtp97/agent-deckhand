@@ -207,6 +207,7 @@ class Hub:
                         "shared": lambda b: hub.setup.set_shared(bool(b.get("allow"))),
                         "token": lambda b: hub.setup.add_token(b),
                         "token_repos": lambda b: hub.setup.set_token_repos(b),
+                        "instructions": lambda b: hub.setup.instructions(str(b.get("name") or "")),
                         "token_remove": lambda b: hub.setup.remove_token(str(b.get("name") or "")),
                         "funnel": lambda b: hub.setup.funnel(),
                         "discord_invite": lambda b: hub.setup.discord_invite(),

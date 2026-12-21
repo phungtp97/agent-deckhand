@@ -88,6 +88,12 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chat_context (
+    channel_id TEXT PRIMARY KEY,
+    summary    TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS worker_keys (
     worker_id  TEXT PRIMARY KEY,
     secret     TEXT NOT NULL,
@@ -136,6 +142,9 @@ class Store:
             cols = {r["name"] for r in self.db.execute("PRAGMA table_info(tasks)").fetchall()}
             if "hidden" not in cols:  # databases created before the control panel's "Clear failed"
                 self.db.execute("ALTER TABLE tasks ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+            icols = {r["name"] for r in self.db.execute("PRAGMA table_info(inbox)").fetchall()}
+            if "reply_to" not in icols:  # the Discord message a user replied to (JSON), for the coordinator's context
+                self.db.execute("ALTER TABLE inbox ADD COLUMN reply_to TEXT NOT NULL DEFAULT ''")
 
     # ---- low level ---------------------------------------------------------------------------
     def q(self, sql: str, args: Iterable[Any] = ()) -> list[dict[str, Any]]:
@@ -216,6 +225,32 @@ class Store:
         """A reusable code (a setup session) that has not expired; None otherwise."""
         r = self.one("SELECT data FROM onetime WHERE sha=? AND kind=? AND used_at IS NULL AND expires_at>=?", (sha, kind, time.time()))
         return json.loads(r["data"]) if r else None
+
+    # ---- conversation context for the coordinator ---------------------------------------------
+    def context_get(self, channel_id: str) -> dict[str, Any] | None:
+        return self.one("SELECT summary, updated_at, updated_by FROM chat_context WHERE channel_id=?", (channel_id or "",))
+
+    def context_set(self, channel_id: str, summary: str, by: str) -> None:
+        if not summary.strip():
+            self.x("DELETE FROM chat_context WHERE channel_id=?", (channel_id or "",))
+            return
+        self.x("INSERT INTO chat_context(channel_id,summary,updated_at,updated_by) VALUES(?,?,?,?) ON CONFLICT(channel_id) "
+               "DO UPDATE SET summary=excluded.summary, updated_at=excluded.updated_at, updated_by=excluded.updated_by",
+               (channel_id or "", summary, time.time(), by))
+
+    def recent_turns(self, channel_id: str, before_id: int, n: int = 3, within_s: float = 6 * 3600) -> list[dict[str, Any]]:
+        """The last `n` messages in this channel before `before_id`, oldest first, each with the coordinator's reply."""
+        rows = self.q("SELECT id, author_name, content, created_at FROM inbox WHERE channel_id=? AND id<? AND created_at>? "
+                      "ORDER BY id DESC LIMIT ?", (channel_id or "", before_id, time.time() - within_s, n))
+        out = []
+        for r in reversed(rows):
+            ev = self.one("SELECT body FROM events WHERE type='reply' AND json_extract(body,'$.inbox_id')=? ORDER BY id DESC LIMIT 1",
+                          (r["id"],))
+            body = (ev or {}).get("body") or {}  # JSON columns come back parsed
+            reply = str(body.get("text", "")) if isinstance(body, dict) else ""
+            out.append({"inbox_id": r["id"], "from": r["author_name"], "text": r["content"][:800], "at": r["created_at"],
+                        "your_reply": reply[:800]})
+        return out
 
     # ---- per-worker keys ---------------------------------------------------------------------
     def worker_key(self, wid: str) -> dict[str, Any] | None:
@@ -341,6 +376,7 @@ class Store:
                 if row["claimed_at"] is None:
                     self.latency("coordinator_pickup_s", now - row["created_at"], f"inbox:{row['id']}")
                 self.db.execute("UPDATE inbox SET claimed_at=?, claimed_by=? WHERE id=?", (now, who, row["id"]))
+                row["claimed_before"] = row["claimed_at"] is not None  # a lease that expired and came back
                 row["claimed_at"], row["claimed_by"] = now, who
             return row
 

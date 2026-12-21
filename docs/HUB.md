@@ -84,7 +84,7 @@ that lets `tag:hub` reach `tag:worker`, the hub cannot open connections to the M
    3. **Add the hub.** In Muse, add the MCP server `https://<vm>.<tailnet>.ts.net/mcp`, store the token from the setup page (step 5) in the vault for that host, and approve the host once ("Always allow").
    4. **Paste** [coordinator-prompt.md](coordinator-prompt.md) as Muse's instructions for this project.
    5. **Wake-up hook.** Give Muse [scripts/coordinator-poll.py](../scripts/coordinator-poll.py) and a hook that runs it every 5 s with `HUB_MCP_URL=https://<vm>.<tailnet>.ts.net/mcp` (no `HUB_TOKEN`: the vault adds the header). Exit 0 starts a session whose first step is `inbox_next`; exit 2 means the hub is down.
-   6. **Check.** In Discord, mention the bot with a plain sentence (not `run`), e.g. `@bot which workers are online?`. The bot answers "Got it (#id)" at once and Muse replies under it, within about a minute when warm.
+   6. **Check.** In Discord, mention the bot with a plain sentence (not `run`), e.g. `@bot which workers are online?`. The bot reacts 🔜 at once, it turns into 👀 when Muse picks it up, and Muse replies under it, within about a minute when warm.
 
 xfarm profile: run `scripts/hub-install.sh xfarm`. Everything stays on 127.0.0.1. Point the local coordinator's MCP client at `http://127.0.0.1:8701/mcp` with a token from step 5.
 
@@ -105,7 +105,8 @@ xfarm profile: run `scripts/hub-install.sh xfarm`. Everything stays on 127.0.0.1
 - Workers follow the hub: a worker that connects on the hub's branch but another commit gets an update task (once per hub version) and restarts itself. Turn it off with `"auto_update_workers": false` in the hub config.
 - While a task runs, its progress message shows elapsed time and the last 8 output lines, edited in place (at most every 3 s). Agents in print mode (agy, `claude -p`) print mostly at the end, so the tail fills in late for them.
 - The coordinator can put up to 3 control-panel cards under its reply (`reply` with `show`: `task:<id>`, `worker:<id>`, `workers`, `tasks`, `blocked`, `run`, `control`), so you answer with a button. It can only pick these views, never define buttons of its own.
-- Anything else goes to the coordinator inbox. You get an instant "Got it (#id)". If the coordinator hasn't checked in for 10 min, the bot says so instead of leaving you guessing.
+- Context for the coordinator: every inbox message comes with `summary` (a short per-channel summary the coordinator keeps on the hub with `reply(summary=…)`), `recent` (the last messages in that channel with its replies) and `replying_to` (the Discord message you answered, with its task id). The setup page has an optional message that tells the coordinator how to use them.
+- Anything else goes to the coordinator inbox. Your message gets a 🔜 reaction at once (queued); it turns into 👀 when the coordinator picks it up. If the coordinator hasn't checked in for 10 min, the bot says so in words. Without the Add Reactions permission the bot answers "Got it (#id)" instead.
 
 **Control panel** (`@bot control`)
 
