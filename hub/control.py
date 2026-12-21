@@ -25,6 +25,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from hub.config import is_protected_branch
 from hub.core import TERMINAL, HubState, NoWorker, PolicyError
 
 PREFIX = "dh:"
@@ -33,7 +34,7 @@ EPHEMERAL = 64
 PRIMARY, SECONDARY, SUCCESS, DANGER = 1, 2, 3, 4
 STATUS_ICON = {"queued": "⏳", "dispatched": "📤", "running": "⚙️", "resuming": "🔌", "succeeded": "✅", "failed": "❌",
                "cancelled": "🛑", "blocked_quota": "🪫"}
-SLOW_TIMEOUT_S = {"doctor": 90, "repos": 60, "cleanup": 60, "update": 420, "screenshot": 90}
+SLOW_TIMEOUT_S = {"doctor": 90, "repos": 60, "cleanup": 60, "update": 420, "screenshot": 90, "push": 200}
 
 
 # ---- small helpers -------------------------------------------------------------------------------
@@ -107,6 +108,12 @@ def _dir_size(path: str) -> int:
     return total
 
 
+def pushable(t: dict[str, Any]) -> bool:
+    res = t.get("result") or {}
+    b = str((res.get("branch") if isinstance(res, dict) else "") or "")
+    return t["kind"] == "agent.run" and t["status"] in TERMINAL and bool(b) and not is_protected_branch(b)
+
+
 def task_components(t: dict[str, Any]) -> list[dict[str, Any]]:
     """Buttons under a task's live progress message."""
     tid = t["task_id"]
@@ -115,6 +122,7 @@ def task_components(t: dict[str, Any]) -> list[dict[str, Any]]:
         button("Log", f"tlog:{tid}", "📜"),
         button("Cancel", f"tcancel:{tid}", "🛑", DANGER) if live else None,
         button("Re-run", f"trerun:{tid}", "🔁", SUCCESS) if (not live and t["kind"] == "agent.run") else None,
+        button("Push", f"tpush:{tid}", "📤") if pushable(t) else None,
         button("Unblock", f"tunblock:{tid}", "✅", SUCCESS) if t.get("blocked_reason") else None,
     )
 
@@ -280,6 +288,8 @@ class ControlPanel:
                 {"type": 1, "components": [{"type": 4, "custom_id": "branch", "label": "Branch (optional)", "style": 1,
                                             "max_length": 100, "required": False,
                                             "placeholder": "empty = its own deckhand/<task> branch"}]},
+                {"type": 1, "components": [{"type": 4, "custom_id": "minutes", "label": "Time limit in minutes (optional)", "style": 1,
+                                            "max_length": 3, "required": False, "placeholder": "30 (up to 240)"}]},
             ],
         }
 
@@ -288,6 +298,11 @@ class ControlPanel:
         params: dict[str, Any] = {"repo": repo, "agent": agent, "prompt": prompt}
         if (fields.get("branch") or "").strip():
             params["branch"] = fields["branch"].strip()
+        mins = (fields.get("minutes") or "").strip()
+        if mins:
+            if not mins.isdigit() or not 1 <= int(mins) <= 240:
+                return self.run_agent(wid, repo, agent, "⛔ Time limit must be a number of minutes from 1 to 240.")
+            params["timeout_s"] = int(mins) * 60
         try:
             t = self.hub.submit("agent.run", params, self.principal(), worker_id=wid or None,
                                 origin={"via": "discord", "channel_id": ch})
@@ -313,6 +328,7 @@ class ControlPanel:
             button("Log", f"tlog:{tid}", "📜", PRIMARY),
             button("Cancel", f"tcancel:{tid}", "🛑", DANGER) if live else None,
             button("Re-run", f"trerun:{tid}", "🔁", SUCCESS) if (not live and t["kind"] == "agent.run") else None,
+            button("Push", f"tpush:{tid}", "📤") if pushable(t) else None,
             button("Unblock", f"tunblock:{tid}", "✅", SUCCESS) if t.get("blocked_reason") else None,
             button("Refresh", f"t:{tid}", "🔄"), back("tasks"),
         ))
@@ -466,6 +482,12 @@ class ControlPanel:
             except (PolicyError, PermissionError, NoWorker, ValueError) as e:
                 return self._update(iid, itok, self.task(arg, f"⛔ {e}"))
             return self._update(iid, itok, self.task(new["task_id"], f"🔁 Re-run of `{arg}` started."))
+        if action == "tpush":
+            t = self.hub.store.task(arg) or {}
+            b = (t.get("result") or {}).get("branch", "")
+            return self._update(iid, itok, self.confirm(
+                f"Push branch `{b}` of **{t.get('repo')}** from **{t.get('worker_id')}** to its `origin` remote? "
+                "Never force; protected branches are refused.", f"cfm:tpush:{arg}", f"t:{arg}"))
         if action == "wupd":
             return self._update(iid, itok, self.confirm(f"Update and restart worker **{arg}**? Running agents keep going in tmux.",
                                                          f"cfm:wupd:{arg}", f"w:{arg}"))
@@ -487,6 +509,8 @@ class ControlPanel:
                 return self._slow(iid, itok, ch, mid, rest, "update", f"⬆️ Updating **{rest}**…")
             if what == "hupd":
                 return self._hub_update(iid, itok, ch, mid)
+            if what == "tpush":
+                return self._push(iid, itok, ch, mid, rest)
         if action == "hcheck":
             self._update(iid, itok, view("🔍 Checking for a hub update…"))
             return self._bg(lambda: self._hub_check(ch, mid))
@@ -532,6 +556,30 @@ class ControlPanel:
                 return t
             time.sleep(1)
         return None
+
+    def _push(self, iid: str, itok: str, ch: str, mid: str, tid: str) -> None:
+        t = self.hub.store.task(tid) or {}
+        if not t or not pushable(t):
+            return self._update(iid, itok, self.task(tid, "⛔ Nothing to push for this task."))
+        params = {"action": "push", "repo": t["repo"], "branch": t["result"]["branch"]}
+        try:
+            pt = self.hub.submit("worker.control", params, self.principal(), worker_id=t["worker_id"], control=True)
+        except (NoWorker, PolicyError, PermissionError, ValueError) as e:
+            return self._update(iid, itok, self.task(tid, f"⛔ {e}"))
+        self._update(iid, itok, self.task(tid, f"📤 Pushing `{params['branch']}`… ⏳ `{pt['task_id']}`"))
+
+        def go():
+            done = self._wait(pt["task_id"], SLOW_TIMEOUT_S["push"])
+            res = (done or {}).get("result") or {}
+            if not done:
+                note = f"⏳ push `{pt['task_id']}` is still running; press 🔄 later."
+            elif res.get("pushed"):
+                note = f"📤 Pushed `{res['branch']}` to `{res.get('remote', 'origin')}`" + \
+                    (f"\n🔗 Open a PR/MR: {res['url']}" if res.get("url") else "")
+            else:
+                note = f"❌ Push failed: {str(res.get('error') or done['status'])[:600]}"
+            self._edit(ch, mid, self.task(tid, note))
+        self._bg(go)
 
     def _finish(self, ch: str, mid: str, wid: str, what: str, tid: str, key: str) -> None:
         try:

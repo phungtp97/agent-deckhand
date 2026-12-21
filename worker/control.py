@@ -134,3 +134,50 @@ def cleanup(logs_dir: str, artifacts_dir: str | None, log_days: float = 7, artif
                 except OSError:
                     pass
     return {"tmux_closed": closed, "files_deleted": files, "freed_mib": round(freed / 2**20, 1)}
+
+
+def compare_url(remote: str, branch: str) -> str:
+    """Web link to open a PR/MR for `branch` on GitHub or GitLab remotes ('' when unknown)."""
+    import re
+    from urllib.parse import quote
+
+    m = re.match(r"^(?:git@|ssh://git@)([^:/]+)[:/](.+?)(?:\.git)?/?$", remote) or \
+        re.match(r"^https?://(?:[^@/]+@)?([^/]+)/(.+?)(?:\.git)?/?$", remote)
+    if not m:
+        return ""
+    host, path = m.group(1), m.group(2)
+    if "github" in host:
+        return f"https://{host}/{path}/compare/{quote(branch, safe='')}?expand=1"
+    if "gitlab" in host:
+        return f"https://{host}/{path}/-/merge_requests/new?merge_request%5Bsource_branch%5D={quote(branch, safe='')}"
+    return ""
+
+
+def push(repo_dir: str, branch: str, extra_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Push a task branch to origin. Never a protected branch; never --force."""
+    from worker.guards import is_protected_branch, redact_secrets
+
+    branch = branch.strip()
+    if not branch or branch.startswith("-") or is_protected_branch(branch):
+        return {"error": f"refusing to push branch '{branch}'"}
+    rc, _ = _run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo_dir)
+    if rc != 0:
+        return {"error": f"branch '{branch}' does not exist in {os.path.basename(repo_dir)}"}
+    rc, remote = _run(["git", "remote", "get-url", "origin"], cwd=repo_dir)
+    if rc != 0:
+        return {"error": "this repo has no 'origin' remote"}
+    import re
+
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}  # fail instead of waiting for a password nobody can type
+    try:
+        r = subprocess.run(["git", "push", "-u", "origin", f"refs/heads/{branch}:refs/heads/{branch}"], cwd=repo_dir,
+                           env=env, capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
+        rc, out = r.returncode, f"{r.stdout}\n{r.stderr}".strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        rc, out = 1, type(e).__name__
+    remote = re.sub(r"//[^@/]+@", "//", remote.strip())  # drop any user:token@ in https remotes
+    out = re.sub(r"//[^@/\s]+@", "//", redact_secrets(out, extra_secrets))[-1500:]
+    if rc != 0:
+        return {"error": f"git push failed: {out}"}
+    remote = redact_secrets(remote, extra_secrets)
+    return {"pushed": True, "branch": branch, "remote": remote, "url": compare_url(remote, branch), "output": out}

@@ -84,7 +84,9 @@ xfarm profile: run `scripts/hub-install.sh xfarm`. Everything stays on 127.0.0.1
 
 **Discord (mention the bot)**
 
-- `run <repo> [agy|codex|claude] <prompt>`: starts now, without the coordinator. The bot answers with a live progress message.
+- `run <repo> [agy|codex|claude] [30m|2h] <prompt>`: starts now, without the coordinator. The bot answers with a live progress message. The optional time limit defaults to 30 minutes (up to 4 h); the 🚀 Run modal has the same field.
+- Reports: the agent is asked to write `.deckhand/out/REPORT.md` and to put deliverables (screenshots, APK, logs) in `.deckhand/out/`. That folder is emptied at the start of each run and kept out of git (`.git/info/exclude`). When the task ends, the worker uploads up to 10 files (100 MiB each) to the hub, and the bot posts **📝 Report** with the report text (or the last output lines when there is none) and the files attached; files over 10 MiB are linked on the hub instead. Workers never hold the Discord token.
+- 📤 **Push** (on a finished agent task, after a confirmation) pushes the task branch to the worker repo's `origin` with the worker's own git credentials: never `--force`, never a protected branch, no password prompt. The reply links to "open a PR/MR" on GitHub or GitLab.
 - `status [task]`, `cancel <task>`, `workers`, `blocked`, `digest`.
 - `update check` lists new commits for the hub's branch. `update` fast-forwards, checks that the new code imports (and rolls back if it doesn't), then restarts the service; the bot says when it is back. Over SSH: `./deckhand hub update` then `sudo systemctl restart deckhand-hub`.
 - Workers follow the hub: a worker that connects on the hub's branch but another commit gets an update task (once per hub version) and restarts itself. Turn it off with `"auto_update_workers": false` in the hub config.

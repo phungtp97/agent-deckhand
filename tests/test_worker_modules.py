@@ -248,15 +248,63 @@ class TestConnectorSyncAndFailover(unittest.TestCase):
                 w.shutdown()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class AgentCommandUnit(unittest.TestCase):
     def test_agy_prompt_attached_to_print(self):
         from worker.delegate import build_agent_command
         cmd = build_agent_command("agy", "/bin/agy", "--do things", model="m1")
         self.assertEqual(cmd, ["/bin/agy", "--mode", "accept-edits", "--model", "m1", "--print=--do things"])
+
+
+class AgentOutUnit(unittest.TestCase):
+    def test_out_dir_report_files_and_exclude(self):
+        from worker.hubtasks import _collect_out, _fresh_out_dir
+
+        repo = tempfile.mkdtemp()
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        out = _fresh_out_dir(repo)
+        with open(os.path.join(out, "REPORT.md"), "w") as f:
+            f.write("did it")
+        os.makedirs(os.path.join(out, "shots"))
+        with open(os.path.join(out, "shots", "a.png"), "wb") as f:
+            f.write(b"png")
+        os.symlink("/etc/hosts", os.path.join(out, "link"))
+        report, files = _collect_out(out)
+        self.assertEqual(report, "did it")
+        self.assertEqual(sorted(os.path.basename(x) for x in files), ["REPORT.md", "a.png"])
+        with open(os.path.join(repo, ".git", "info", "exclude")) as f:
+            self.assertIn(".deckhand/", f.read())
+        st = subprocess.run(["git", "status", "--short"], cwd=repo, capture_output=True, text=True).stdout
+        self.assertEqual(st.strip(), "")
+        _fresh_out_dir(repo)  # a new run starts empty and doesn't add the exclude line twice
+        self.assertEqual(os.listdir(out), [])
+        with open(os.path.join(repo, ".git", "info", "exclude")) as f:
+            self.assertEqual(f.read().count(".deckhand/"), 1)
+
+    def test_compare_url(self):
+        from worker.control import compare_url
+
+        self.assertEqual(compare_url("git@github.com:me/app.git", "deckhand/t-1"),
+                         "https://github.com/me/app/compare/deckhand%2Ft-1?expand=1")
+        self.assertIn("/-/merge_requests/new", compare_url("https://gitlab.com/g/p.git", "b"))
+        self.assertEqual(compare_url("/srv/repo.git", "b"), "")
+
+    def test_push_refuses_protected_and_pushes_to_origin(self):
+        from worker.control import push
+
+        base = tempfile.mkdtemp()
+        remote, repo = os.path.join(base, "remote.git"), os.path.join(base, "repo")
+        subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
+        g = lambda *a: subprocess.run(["git", "-C", repo, "-c", "user.email=t@t", "-c", "user.name=t", *a], check=True, capture_output=True)
+        with open(os.path.join(repo, "f"), "w") as f:
+            f.write("x")
+        g("add", "f"); g("commit", "-qm", "c"); g("checkout", "-qb", "deckhand/t-1"); g("remote", "add", "origin", remote)
+        self.assertIn("refusing", push(repo, "main")["error"])
+        self.assertIn("does not exist", push(repo, "nope")["error"])
+        r = push(repo, "deckhand/t-1")
+        self.assertTrue(r.get("pushed"), r)
+        heads = subprocess.run(["git", "-C", remote, "branch"], capture_output=True, text=True).stdout
+        self.assertIn("deckhand/t-1", heads)
 
 
 if __name__ == "__main__":

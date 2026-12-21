@@ -246,6 +246,10 @@ class BotUnit(unittest.TestCase):
                 "author": {"id": author, "username": "me"}, "mentions": [{"id": "BOT"}]}
 
     def test_parse(self):
+        self.assertEqual(parse_command("run demo codex 2h build the app"),
+                         {"cmd": "run", "repo": "demo", "agent": "codex", "timeout_s": 7200, "prompt": "build the app"})
+        self.assertEqual(parse_command("run demo 45m fix it")["timeout_s"], 2700)
+        self.assertEqual(parse_command("run demo 45m")["cmd"], "error")
         self.assertEqual(parse_command("run demo codex fix it"), {"cmd": "run", "repo": "demo", "agent": "codex", "prompt": "fix it"})
         self.assertEqual(parse_command("run demo fix it")["agent"], "agy")
         self.assertEqual(parse_command("what's blocked?")["cmd"], "inbox")
@@ -291,6 +295,7 @@ echo "fake agy: $*"
 if [ -n "$FAKE_AUTH" ]; then echo "Error: not logged in. Run agy login first."; exit 1; fi
 for i in 1 2 3; do echo "step $i"; sleep 0.3; done
 echo "edit" >> NOTES.md
+mkdir -p .deckhand/out && echo "fake report: built it" > .deckhand/out/REPORT.md
 echo "All tests passed"
 exit ${FAKE_EXIT:-0}
 """
@@ -421,6 +426,10 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t["status"], "succeeded", t["result"])
         self.assertTrue(t["result"]["branch"].startswith("deckhand/"))  # main was protected -> own branch
         self.assertIn("NOTES.md", t["result"]["git_status"])
+        self.assertNotIn(".deckhand", t["result"]["git_status"])
+        self.assertEqual(t["result"]["report"], "fake report: built it")
+        self.assertEqual(t["result"]["out_files"], ["REPORT.md"])
+        self.assertEqual([a["name"] for a in t["artifacts"] or []], ["REPORT.md"])
         log = self.hub.state.task_log(t["task_id"])["log_tail"]
         self.assertTrue(any("step 3" in ln for ln in log), log)
         # claimed tests pass, no test command in the log -> flagged
@@ -529,6 +538,17 @@ class ProgressLineUnit(unittest.TestCase):
         self.assertIn("step 2", s)
         done = progress_line({**t, "status": "succeeded", "result": {}}, ["step 2"])
         self.assertNotIn("step 2", done)
+
+    def test_report_text_prefers_report_md(self):
+        from hub.discord import report_text
+
+        t = {"task_id": "t-1", "kind": "agent.run", "repo": "r", "status": "succeeded",
+             "result": {"report": "## Done\nbuilt it", "output_tail": "noise"}}
+        self.assertIn("built it", report_text(t))
+        self.assertIn("last output", report_text({**t, "result": {"output_tail": "a\nb"}}))
+        self.assertEqual(report_text({**t, "status": "running"}), "")
+        long = report_text({**t, "result": {"report": "x" * 3000}})
+        self.assertIn("full report attached", long)
 
     def test_failed_agent_shows_exit_and_tail(self):
         from hub.discord import progress_line
@@ -702,6 +722,25 @@ class ControlUnit(unittest.TestCase):
         rtype, data = self.modal_submit("runm:mac-b:demo:agy", {"prompt": "x y z"})
         self.assertIn("⛔", data["content"])
         self.assertEqual(len(self.state.store.tasks(limit=10)), 1)
+
+    def test_modal_time_limit_and_push_confirmation(self):
+        online(self.state, "mac-b")
+        _, data = self.modal_submit("runm::demo:agy", {"prompt": "build it", "minutes": "abc"})
+        self.assertIn("1 to 240", data["content"])
+        self.modal_submit("runm::demo:agy", {"prompt": "build it", "minutes": "90"})
+        t = self.state.store.tasks(limit=1)[0]
+        self.assertEqual(t["params"]["timeout_s"], 5400)
+        self.assertNotIn("dh:tpush:" + t["task_id"], self.ids(self.click("t:" + t["task_id"])[1]))
+        self.state.store.update_task(t["task_id"], status="succeeded", result={"branch": "deckhand/x", "ok": True})
+        self.assertIn("dh:tpush:" + t["task_id"], self.ids(self.click("t:" + t["task_id"])[1]))
+        data = self.click("tpush:" + t["task_id"])[1]
+        self.assertIn("deckhand/x", data["content"])
+        self.assertEqual(len(self.state.store.tasks(limit=10)), 1)  # nothing pushed before confirming
+        self.click("cfm:tpush:" + t["task_id"])
+        pt = self.state.store.tasks(limit=1)[0]
+        self.assertEqual((pt["kind"], pt["params"]), ("worker.control", {"action": "push", "repo": "demo", "branch": "deckhand/x"}))
+        self.state.store.update_task(t["task_id"], result={"branch": "main"})
+        self.assertNotIn("dh:tpush:" + t["task_id"], self.ids(self.click("t:" + t["task_id"])[1]))
 
     def test_clear_failed_with_confirmation(self):
         online(self.state, "mac-b")

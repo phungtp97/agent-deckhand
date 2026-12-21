@@ -1,6 +1,6 @@
 """The hub's Discord bot: always-on ingress, instant ack, direct `run`, live progress, alerts.
 
-* `@bot run <repo> [agy|codex|claude] <prompt>` starts work directly (no coordinator).
+* `@bot run <repo> [agy|codex|claude] [30m|2h] <prompt>` starts work directly (no coordinator).
 * `@bot status [task]`, `cancel <task>`, `workers`, `blocked`, `digest`, `help`.
 * `@bot control` posts the control panel (buttons; see hub/control.py).
 * `@bot update [check]` pulls the hub's new code (fast-forward only) and restarts the service.
@@ -34,7 +34,7 @@ LIVE_LINES = 8  # agent output lines shown in the progress message while a task 
 HELP = (
     "**deckhand hub**\n"
     "🎛️ `control`: control panel with buttons (workers, repos, doctor, tasks, hub, add worker)\n"
-    "`run <repo> [agy|codex|claude] <prompt>`: start a coding agent now\n"
+    "`run <repo> [agy|codex|claude] [30m|2h] <prompt>`: start a coding agent now (default limit 30m)\n"
     "`status [task]` · `cancel <task>` · `workers` · `blocked` · `digest`\n"
     "`update check` · `update`: pull the hub's new code and restart\n"
     "Anything else goes to the coordinator, who answers here."
@@ -48,15 +48,26 @@ def parse_command(text: str) -> dict[str, Any]:
     head, _, rest = t.partition(" ")
     h = head.lower()
     if h == "run":
-        toks = rest.strip().split(None, 2)
+        toks = rest.split()
         if len(toks) < 2:
-            return {"cmd": "error", "error": "usage: run <repo> [agy|codex|claude] <prompt>"}
-        repo = toks[0]
-        if toks[1].lower() in AGENTS:
-            if len(toks) < 3:
-                return {"cmd": "error", "error": "missing prompt"}
-            return {"cmd": "run", "repo": repo, "agent": toks[1].lower(), "prompt": toks[2]}
-        return {"cmd": "run", "repo": repo, "agent": "agy", "prompt": rest.strip()[len(repo):].strip()}
+            return {"cmd": "error", "error": "usage: run <repo> [agy|codex|claude] [30m|2h] <prompt>"}
+        out: dict[str, Any] = {"cmd": "run", "repo": toks[0], "agent": "agy"}
+        body = rest.strip()[len(toks[0]):].strip()
+        for _ in range(2):  # optional agent and time limit, in either order
+            first = body.split(None, 1)[0] if body else ""
+            if first.lower() in AGENTS and "agent_set" not in out:
+                out["agent"], out["agent_set"] = first.lower(), True
+            elif re.fullmatch(r"\d{1,3}[mh]", first.lower()) and "timeout_s" not in out:
+                n = int(first[:-1])
+                out["timeout_s"] = n * (3600 if first.lower().endswith("h") else 60)
+            else:
+                break
+            body = body[len(first):].strip()
+        out.pop("agent_set", None)
+        if not body:
+            return {"cmd": "error", "error": "missing prompt"}
+        out["prompt"] = body
+        return out
     if h in ("control", "panel", "menu"):
         return {"cmd": "control", "arg": ""}
     if h in ("status", "cancel", "workers", "blocked", "digest", "help", "update"):
@@ -129,6 +140,24 @@ def progress_line(t: dict[str, Any], live: list[str] | None = None) -> str:
         if res.get("tmux_session"):
             s += f"\nWatch: `tmux -L deckhand attach -t {res['tmux_session']}` on {t.get('worker_id')}"
     return s
+
+
+def report_text(t: dict[str, Any], limit: int = 1500) -> str:
+    """The agent's report for Discord: REPORT.md, or the end of its output when it wrote none."""
+    res = t.get("result") or {}
+    if not isinstance(res, dict) or t["status"] not in ("succeeded", "failed"):
+        return ""
+    body = str(res.get("report") or "").strip()
+    src = "REPORT.md"
+    if not body and t["status"] == "succeeded":
+        body = "\n".join(str(res.get("output_tail") or "").splitlines()[-15:]).strip()
+        src = "last output"
+    if not body:
+        return ""
+    cut = len(body) > limit
+    body = body[:limit].rstrip() + ("\n… (full report attached)" if cut and res.get("report") else "\n…" if cut else "")
+    icon = "📝" if t["status"] == "succeeded" else "📝❌"
+    return f"{icon} **Report** `{t['task_id']}` · {t.get('repo')} · {src}\n{body}"
 
 
 class DiscordHubBot(Notifier):
@@ -214,7 +243,10 @@ class DiscordHubBot(Notifier):
             if not c["prompt"]:
                 return "⚠️ missing prompt"
             try:
-                t = self.hub.submit("agent.run", {"repo": c["repo"], "agent": c["agent"], "prompt": c["prompt"]}, p,
+                params = {"repo": c["repo"], "agent": c["agent"], "prompt": c["prompt"]}
+                if c.get("timeout_s"):
+                    params["timeout_s"] = c["timeout_s"]
+                t = self.hub.submit("agent.run", params, p,
                                     origin={"via": "discord", "channel_id": ch, "message_id": mid})
             except (PolicyError, PermissionError) as e:
                 return f"⛔ {e}"
@@ -380,8 +412,11 @@ class DiscordHubBot(Notifier):
             arts = [a for a in t.get("artifacts") or [] if a.get("path") and os.path.isfile(a["path"])]
             small = [a["path"] for a in arts if os.path.getsize(a["path"]) <= MAX_ATTACH][:10]
             big = [a for a in arts if os.path.getsize(a["path"]) > MAX_ATTACH]
-            if small or big:
-                text = f"📎 `{tid}` artifacts" + "".join(f"\n{a['name']}: {a.get('url', '')}" for a in big)
+            report = report_text(t) if t["kind"] == "agent.run" else ""
+            if report or small or big:
+                text = report or f"📎 `{tid}` artifacts"
+                text += "".join(f"\n📦 {a['name']} ({a.get('size', 0) / 2**20:.0f} MiB, too big for Discord): {a.get('url', '')}"
+                                for a in big)
                 self.post(text, ch, small)
 
     def nudge_check(self) -> int:

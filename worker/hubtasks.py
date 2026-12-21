@@ -134,8 +134,13 @@ class HubToolbox:
         return not res.get("isError"), res, arts
 
     # ---- worker.control (Discord control panel) ----------------------------------------------
-    def control(self, action: str) -> dict[str, Any]:
+    def control(self, action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         from worker import control
+
+        if action == "push":
+            p = params or {}
+            repo_dir = os.path.realpath(self.allowlist.resolve_repo_dir(p.get("repo", ""), None))
+            return control.push(repo_dir, str(p.get("branch") or ""), self.extra_secrets)
 
         if action == "doctor":
             return control.doctor(self.allowlist, self.logs_dir)
@@ -163,9 +168,13 @@ class HubToolbox:
         agents = detect_coding_agents()
         if agent not in agents:
             raise FileNotFoundError(f"coding agent '{agent}' is not installed here (available: {sorted(agents)})")
+        out_dir = ""
+        if params.get("report", True):
+            out_dir = _fresh_out_dir(repo_dir)
+            prompt = f"{prompt}\n\n{REPORT_HINT}"
         cmd = build_agent_command(agent, agents[agent], prompt, model=params.get("model"))
         timeout = max(60, min(4 * 3600, int(params.get("timeout_s", 1800))))
-        return {"agent": agent, "repo_dir": repo_dir, "branch": branch, "cmd": cmd, "timeout_s": timeout,
+        return {"agent": agent, "repo_dir": repo_dir, "branch": branch, "cmd": cmd, "timeout_s": timeout, "out_dir": out_dir,
                 "log": os.path.join(self.logs_dir, f"{tid}.log"), "rc": os.path.join(self.logs_dir, f"{tid}.rc")}
 
     async def run_agent(self, tid: str, params: dict[str, Any], emit: Callable[..., Awaitable[None]], sleep) -> dict[str, Any]:
@@ -247,7 +256,10 @@ class HubToolbox:
         from worker.watch import auth_problem
 
         auth = "" if (not timed_out and rc == 0) else auth_problem("\n".join(tail))
+        report, out_files = await _to_thread(_collect_out, spec["out_dir"], self.extra_secrets)
         return {
+            "report": report,
+            "out_files": out_files,
             "auth_problem": auth,
             "ok": (not timed_out) and rc == 0,
             "agent": spec["agent"],
@@ -259,7 +271,7 @@ class HubToolbox:
             "git_status": git_status,
             "diff_stat": diff_stat,
             "tmux_session": session if tmux else None,
-            "worker_version": _version(),
+            "worker_version": _deckhand_version(),
         }
 
     def cancel_agent(self, tid: str) -> None:
@@ -310,6 +322,65 @@ def upload_artifact(api_base: str, secret: str, wid: str, tid: str, path: str, t
         })
         with urllib.request.urlopen(req, timeout=timeout_s) as r:
             return json.loads(r.read().decode() or "{}")
+
+
+# ---- the agent's report and deliverables -----------------------------------------------------
+OUT_DIR = os.path.join(".deckhand", "out")
+REPORT_HINT = (
+    "When you finish, write a short report for the person who gave you this task to .deckhand/out/REPORT.md: "
+    "what you did, how to run or test it, and anything left open. Put deliverables they should see "
+    "(screenshots, a built APK or app bundle, logs) in .deckhand/out/ too. That folder is not committed."
+)
+OUT_MAX_FILES = 10
+OUT_MAX_BYTES = 100 * 2**20
+REPORT_MAX_CHARS = 6000
+
+
+def _fresh_out_dir(repo_dir: str) -> str:
+    """Empty <repo>/.deckhand/out for this run and keep .deckhand/ out of git."""
+    out = os.path.join(repo_dir, OUT_DIR)
+    if os.path.isdir(out) and not os.path.islink(out):
+        shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out, exist_ok=True)
+    if _is_git_repo(repo_dir):
+        try:
+            gd = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=repo_dir, capture_output=True, text=True, timeout=5).stdout.strip()
+            excl = os.path.join(repo_dir, gd, "info", "exclude")
+            os.makedirs(os.path.dirname(excl), exist_ok=True)
+            have = ""
+            if os.path.exists(excl):
+                with open(excl, encoding="utf-8") as f:
+                    have = f.read()
+            if ".deckhand/" not in have.splitlines():
+                with open(excl, "a", encoding="utf-8") as f:
+                    f.write(("" if have.endswith("\n") or not have else "\n") + ".deckhand/\n")
+        except Exception:
+            pass
+    return out
+
+
+def _collect_out(out_dir: str, extra_secrets: tuple[str, ...] = ()) -> tuple[str, list[str]]:
+    """(REPORT.md text, deliverable paths) from the run's out folder; files stay inside it."""
+    if not out_dir or not os.path.isdir(out_dir):
+        return "", []
+    root = os.path.realpath(out_dir)
+    report, files = "", []
+    for dp, dns, fns in os.walk(root):
+        dns[:] = sorted(d for d in dns if not d.startswith("."))
+        for fn in sorted(fns):
+            p = os.path.join(dp, fn)
+            rp = os.path.realpath(p)
+            if os.path.islink(p) or not rp.startswith(root + os.sep) or not os.path.isfile(rp):
+                continue
+            if fn.lower() == "report.md" and dp == root:
+                try:
+                    with open(rp, encoding="utf-8", errors="replace") as f:
+                        report = redact_secrets(f.read(REPORT_MAX_CHARS), extra_secrets)
+                except OSError:
+                    pass
+            if os.path.getsize(rp) <= OUT_MAX_BYTES and len(files) < OUT_MAX_FILES:
+                files.append(rp)
+    return report.strip(), files
 
 
 # ---- helpers -------------------------------------------------------------------------------
@@ -371,11 +442,3 @@ def _git_summary(repo_dir: str, extra_secrets: tuple[str, ...]) -> tuple[str, st
         return redact_secrets(ds.strip(), extra_secrets), redact_secrets(st.strip(), extra_secrets)
     except Exception:
         return "", ""
-
-
-def _version() -> str:
-    try:
-        from hub.selfupdate import version
-        return version()
-    except Exception:
-        return "unknown"

@@ -666,6 +666,10 @@ class Worker:
                     await self._upload(tid, pth)
             elif kind == "agent.run":
                 result = await self.toolbox.run_agent(tid, params, self.emit, asyncio.sleep)
+                files = result.pop("out_files", None) or []
+                for pth in files:
+                    await self._upload(tid, pth)
+                result["out_files"] = [os.path.basename(x) for x in files]
                 if not result.get("ok"):
                     status = "failed"
                 if result.get("auth_problem") and self.alerts_on:
@@ -673,7 +677,7 @@ class Worker:
                                     message=f"🔑 `{result.get('agent')}` is not signed in on this machine: "
                                             f"{result['auth_problem']}. Sign in there, then 🔁 Re-run `{tid}`.")
             elif kind == "worker.control":
-                result = await asyncio.to_thread(self.toolbox.control, params.get("action", ""))
+                result = await asyncio.to_thread(self.toolbox.control, params.get("action", ""), params)
                 if result.get("error"):
                     status = "failed"
             elif kind == "stream.start":
