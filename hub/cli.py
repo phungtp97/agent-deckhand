@@ -149,6 +149,38 @@ def cmd_start(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_discord(a: argparse.Namespace) -> int:
+    """Set or replace the Discord bot token (hidden input), channel and allowed users."""
+    import getpass
+
+    cfg = HubConfig.load(a.config)
+    d = dict(cfg.discord or {})
+    tok_path = d.get("token_file") or os.path.join(cfg.data_dir, "discord.token")
+    if a.token:
+        tok = getpass.getpass("Discord bot token (input hidden): ").strip()
+        if len(tok) < 50 or " " in tok:
+            print("that does not look like a bot token (Developer Portal → your app → Bot → Reset Token)", file=sys.stderr)
+            return 2
+        os.makedirs(os.path.dirname(tok_path), mode=0o700, exist_ok=True)
+        fd = os.open(tok_path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(tok)
+        os.replace(tok_path + ".tmp", tok_path)
+        d["token_file"] = tok_path
+    if a.channel:
+        d["channel_id"] = a.channel.strip()
+    if a.users is not None:
+        d["allowed_user_ids"] = [u.strip() for u in a.users.split(",") if u.strip()]
+    d["enabled"] = bool(PROFILES[cfg.profile]["discord"] or a.channel) and bool(d.get("channel_id")) and os.path.isfile(tok_path)
+    cfg.discord = d
+    cfg.save(a.config)
+    print(json.dumps({"enabled": d["enabled"], "channel_id": d.get("channel_id"), "allowed_user_ids": d.get("allowed_user_ids"),
+                      "token_saved": os.path.isfile(tok_path),
+                      "next": "restart the hub: sudo systemctl restart deckhand-hub  (macOS: launchctl kickstart -k gui/$(id -u)/dev.deckhand.hub)"},
+                     indent=2))
+    return 0
+
+
 def cmd_setup_link(a: argparse.Namespace) -> int:
     from hub.setup import make_setup_link
     from hub.store import Store
@@ -226,6 +258,11 @@ def add_parser(sub) -> None:
     t.set_defaults(func=cmd_token)
     s = hs.add_parser("start", help="Run the hub in the foreground (systemd/launchd run this)")
     s.set_defaults(func=cmd_start)
+    dc = hs.add_parser("discord", help="Set the Discord bot token (hidden input), channel and allowed users")
+    dc.add_argument("--token", action="store_true", help="Ask for the bot token (input hidden) and save it (0600)")
+    dc.add_argument("--channel", help="Channel id the bot posts in")
+    dc.add_argument("--users", help="Comma-separated Discord user ids allowed to use the bot")
+    dc.set_defaults(func=cmd_discord)
     sl = hs.add_parser("setup-link", help="Print a one-time link to the setup page (add workers and coordinators)")
     sl.add_argument("--host", help="Host name to put in the link (default: this machine's tailnet name)")
     sl.set_defaults(func=cmd_setup_link)

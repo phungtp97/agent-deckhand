@@ -5,6 +5,8 @@ inbox, routes tasks to the worker that fits, notices blocked work, runs schedule
 talks to Discord. It is a package inside deckhand (`hub/`), switched on by
 `"enabled": true` in `~/.config/deckhand/hub.json`.
 
+New here? Follow [GETTING-STARTED.md](GETTING-STARTED.md) first: Discord bot, hub, setup page, workers, coordinator. This page is the reference.
+
 Design and trade-offs: [hub-mcp-brief.md](hub-mcp-brief.md) and [hub-flow.html](hub-flow.html).
 
 ## Profiles

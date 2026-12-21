@@ -713,6 +713,11 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         tok = json.loads(raw)
         self.assertTrue(tok["token"].startswith("dhk_"))
         self.assertIn("inbox_next", tok["prompt"])
+        self.assertEqual([x["title"] for x in tok["steps"]][:3], ["Connect to the hub", "Give it its instructions", "Wake it up when there is work"])
+        self.assertIn(tok["mcp_url"], tok["steps"][0]["text"])
+        self.assertNotIn(tok["token"], json.dumps(tok["steps"]))  # the token never goes into a chat message
+        st, _, raw = await asyncio.to_thread(call, "GET", "/api/setup/state", None, cookie)
+        self.assertFalse(json.loads(raw)["discord"]["token_set"])
         self.assertEqual(await asyncio.to_thread(rpc, tok["token"]), 200)
         self.assertEqual(await asyncio.to_thread(rpc, self.token), 200)  # existing tokens kept
         # changing its repos keeps the token; creating it again is refused

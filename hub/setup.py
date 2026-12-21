@@ -32,6 +32,8 @@ POLL_SCRIPT = os.path.join(ROOT, "scripts", "coordinator-poll.py")
 _WID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9._/:@-]{1,200}$")
+# View Channel, Send Messages, Embed Links, Attach Files, Read Message History: all the hub bot uses.
+DISCORD_PERMISSIONS = 1024 | 2048 | 16384 | 32768 | 65536
 
 
 class SetupError(ValueError):
@@ -144,6 +146,7 @@ class Setup:
                        for t in self.cfg.tokens],
             "repos": [{"name": r, "sensitive": self.sensitive(r)} for r in self.known_repos()],
             "sensitive": list(self.cfg.sensitive_repos),
+            "discord": self.discord_state(),
         }
 
     # ---- workers -----------------------------------------------------------------------------
@@ -165,6 +168,9 @@ class Setup:
         hub_host = (host or "").split(":")[0] or self.dns_name().split(".")[0] or self.cfg.bind
         api = f"http://{hub_host}:{self.cfg.api_port}"
         origin, branch = _git("remote", "get-url", "origin"), _git("rev-parse", "--abbrev-ref", "HEAD") or "main"
+        m = re.match(r"^(?:git@|ssh://git@)github\.com[:/](.+?)(?:\.git)?$", origin)
+        if m:  # a new machine may have no GitHub SSH key: clone over https
+            origin = f"https://github.com/{m.group(1)}.git"
         clone = f"git clone -b {branch} {origin} ~/agent-deckhand && cd ~/agent-deckhand" if origin else "cd <agent-deckhand checkout>"
         return {
             "worker_id": wid, "expires_at": exp,
@@ -215,7 +221,8 @@ class Setup:
         out: dict[str, str] = {}
         self._save(lambda c: out.update(token=c.add_token(name, repos)))
         return {"name": name, "token": out["token"], "repos": repos, "mcp_url": self.mcp_url(),
-                "prompt": coordinator_prompt(), "hook": f"HUB_MCP_URL={self.mcp_url()} python3 coordinator-poll.py"}
+                "prompt": coordinator_prompt(), "hook": f"HUB_MCP_URL={self.mcp_url()} python3 coordinator-poll.py",
+                "steps": coordinator_steps(self.mcp_url(), poll_script_url())}
 
     def set_token_repos(self, body: dict[str, Any]) -> dict[str, Any]:
         """Change what an existing coordinator may reach. The token itself stays the same."""
@@ -258,6 +265,41 @@ class Setup:
         fresh.save(self.config_path)
         self.cfg.reload_tokens(self.config_path)
 
+    # ---- discord -----------------------------------------------------------------------------
+    def discord_state(self) -> dict[str, Any]:
+        d = self.cfg.discord or {}
+        tok_path = d.get("token_file") or os.path.join(self.cfg.data_dir, "discord.token")
+        return {"enabled": bool(d.get("enabled")), "channel_id": d.get("channel_id") or "",
+                "allowed_users": list(d.get("allowed_user_ids") or []), "token_set": os.path.isfile(tok_path),
+                "connected": bool(getattr(self.hub.notifier, "me", ""))}  # the bot sets `me` on READY
+
+    def discord_invite(self) -> dict[str, Any]:
+        """The bot's invite link with exactly the permissions the hub needs (read from the bot token)."""
+        import urllib.error
+        import urllib.request
+
+        d = self.cfg.discord or {}
+        tok_path = d.get("token_file") or os.path.join(self.cfg.data_dir, "discord.token")
+        try:
+            with open(tok_path, encoding="utf-8") as f:
+                tok = f.read().strip()
+        except OSError:
+            raise SetupError("no bot token yet: run `./deckhand hub discord --token` on the hub") from None
+        req = urllib.request.Request("https://discord.com/api/v10/oauth2/applications/@me",
+                                     headers={"Authorization": f"Bot {tok}", "User-Agent": "deckhand-hub (setup)"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                app = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            raise SetupError("Discord refused the bot token (401): reset it in the Developer Portal and set it again"
+                             if e.code == 401 else f"Discord answered {e.code}") from None
+        except (urllib.error.URLError, OSError) as e:
+            raise SetupError(f"cannot reach Discord: {e}") from None
+        flags = int(app.get("flags") or 0)
+        content_intent = bool(flags & ((1 << 18) | (1 << 19)))  # GATEWAY_MESSAGE_CONTENT(_LIMITED)
+        return {"app_id": app.get("id"), "name": app.get("name"), "message_content_intent": content_intent,
+                "invite_url": invite_url(str(app.get("id")))}
+
     # ---- hub ---------------------------------------------------------------------------------
     def funnel(self) -> dict[str, Any]:
         try:
@@ -281,6 +323,41 @@ class Setup:
             threading.Timer(1.5, self.restart).start()
             r["restarting"] = True
         return r
+
+
+def invite_url(app_id: str) -> str:
+    return f"https://discord.com/oauth2/authorize?client_id={app_id}&scope=bot&permissions={DISCORD_PERMISSIONS}"
+
+
+def poll_script_url() -> str:
+    """A raw GitHub link to coordinator-poll.py pinned to the commit the hub runs, when origin is on GitHub."""
+    origin = _git("remote", "get-url", "origin")
+    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$", origin)
+    sha_ = _git("log", "-1", "--format=%H", "--", "scripts/coordinator-poll.py")
+    if not m or not sha_:
+        return ""
+    return f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}/{sha_}/scripts/coordinator-poll.py"
+
+
+def coordinator_steps(mcp_url: str, script_url: str) -> list[dict[str, str]]:
+    """Messages to send to an agent-style coordinator (Muse or similar), in order, with this hub's URL filled in."""
+    host = re.sub(r"^https?://", "", mcp_url).split("/")[0]
+    fetch = (f"Download {script_url} to ~/deckhand/coordinator-poll.py. It is stdlib Python; read it before using it."
+             if script_url else "I will give you coordinator-poll.py (download it from this page). Save it as ~/deckhand/coordinator-poll.py and read it before using it.")
+    return [
+        {"title": "Connect to the hub", "note": "When it opens Secure Entry, paste the token above there, never in the chat. Allow the host once (\"Always allow\"). Done when it lists your workers.",
+         "text": f"Add a remote MCP server:\n- URL: {mcp_url}\n- Auth: header \"Authorization: Bearer <token>\". Ask me for the token through Secure Entry "
+                 f"and store it in the vault for host {host} only. Never show it in chat.\nThen call the tools \"workers\" and \"inbox_peek\" and show me the results."},
+        {"title": "Give it its instructions", "note": "After this you can close this page: the token is in its vault.",
+         "text": "From now on, follow these instructions whenever you work with the deckhand hub. Save them as your standing instructions for this project:\n\n"
+                 + coordinator_prompt()},
+        {"title": "Wake it up when there is work", "note": "Without this it only acts when you open it yourself.",
+         "text": f"Set up a wake-up hook:\n1. {fetch}\n2. Run it every 5 seconds with HUB_MCP_URL={mcp_url}. Do not set HUB_TOKEN: the vault adds the Authorization header.\n"
+                 "3. Exit code 0 means work is waiting: start a session that follows my deckhand instructions, beginning with inbox_next. "
+                 "Exit 1 means nothing to do. Exit 2 means the hub is unreachable: tell me once, don't loop."},
+        {"title": "Try it", "note": "The bot answers \"Got it (#id)\" at once; the coordinator replies under it, usually within a minute.",
+         "text": "@bot which workers are online?"},
+    ]
 
 
 def coordinator_prompt() -> str:

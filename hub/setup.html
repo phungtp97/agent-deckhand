@@ -56,6 +56,25 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
   <p class="sub" id="hubline">Loading…</p>
 
   <section>
+    <h2>💬 Discord</h2>
+    <div id="discord"></div>
+    <details style="margin-top:10px">
+      <summary>How to make the bot</summary>
+      <ol class="meta" style="padding-left:20px">
+        <li><a href="https://discord.com/developers/applications" target="_blank" rel="noopener">Developer Portal</a> → <b>New Application</b> (any name).</li>
+        <li><b>Bot</b> tab → turn on <b>Message Content Intent</b> → <b>Reset Token</b> and copy it.</li>
+        <li>On the hub: <code>./deckhand hub discord --token</code> and paste it (hidden). The token never goes through this page.</li>
+        <li>Discord → Settings → Advanced → <b>Developer Mode</b> on. Right-click your channel → <b>Copy Channel ID</b>; right-click your name → <b>Copy User ID</b>.</li>
+        <li>On the hub: <code>./deckhand hub discord --channel &lt;channel id&gt; --users &lt;your user id&gt;</code>, then restart the hub.</li>
+        <li>Press <b>Invite link</b> below, add the bot to your server, and make sure it can see the channel.</li>
+      </ol>
+    </details>
+    <div class="row" style="margin-top:8px"><button id="invite-btn">Invite link</button></div>
+    <div class="err" id="discord-err"></div>
+    <div id="discord-out"></div>
+  </section>
+
+  <section>
     <h2>🖥️ Workers</h2>
     <div id="workers"></div>
     <details style="margin-top:10px" id="shared-box">
@@ -147,6 +166,13 @@ async function load() {
     el("div", {}, `MCP for coordinators: ${h.mcp_url}`),
     el("div", {}, `Discord bot: ${h.discord ? "on" : "off"} · public /mcp: ${h.public_mcp ? "on (Funnel)" : "off"}`),
   );
+  const d = state.discord;
+  const dLine = !d.token_set ? "⚪ No bot token yet: see “How to make the bot”."
+    : !d.channel_id ? "🟡 Token saved, no channel yet: run ./deckhand hub discord --channel <id> --users <id>."
+    : !d.enabled ? "🟡 Set up but off: restart the hub."
+    : d.connected ? `🟢 Connected · channel ${d.channel_id} · users ${d.allowed_users.join(", ") || "none"}`
+    : `🟡 On, not connected yet · channel ${d.channel_id}`;
+  $("discord").replaceChildren(el("p", { class: "meta" }, dLine));
   const ws = $("workers");
   ws.replaceChildren();
   if (!state.workers.length) ws.append(el("p", { class: "meta" }, "No worker has connected yet."));
@@ -253,13 +279,19 @@ $("token-btn").addEventListener("click", async () => {
   try {
     const t = await api("/api/setup/token", { name, repos });
     const out = $("token-out");
+    const steps = (t.steps || []).map((st, i) => el("div", { style: "margin-top:14px" },
+      el("div", { class: "name" }, `${i + 2}. ${st.title}`),
+      el("p", { class: "meta", style: "margin:2px 0" }, st.note),
+      copyBlock(st.text, i === 3 ? "Type in Discord:" : "Send this message to the coordinator:")));
     out.replaceChildren(
-      el("p", {}, "🔑 Shown once. Put it straight into the coordinator's secret vault; never paste it in Discord or a chat."),
-      copyBlock(t.token, "Token (Authorization: Bearer …)"),
-      copyBlock(t.mcp_url, "MCP server URL"),
-      copyBlock(t.prompt, "Coordinator instructions (paste as its prompt)"),
-      copyBlock(t.hook, "Wake-up hook, every 5 s (exit 0 → start a session with inbox_next)"),
-      el("p", {}, el("a", { href: "/setup/coordinator-poll.py" }, "⬇️ coordinator-poll.py"), el("span", { class: "meta" }, " (stdlib Python, give it to the coordinator)")),
+      el("div", { class: "name" }, "1. Keep the token at hand"),
+      el("p", { class: "meta", style: "margin:2px 0" }, "Shown once. Don't paste it anywhere yet: the coordinator asks for it in the next step (Secure Entry / its secret vault). Never in a chat or Discord."),
+      copyBlock(t.token, "Token"),
+      ...steps,
+      el("details", { style: "margin-top:14px" }, el("summary", {}, "Other MCP clients (Claude Code, Cursor, a local agent)"),
+        el("p", { class: "meta" }, "Point it at the URL with the token as a bearer header, and use the instructions from step 3 as its system prompt."),
+        copyBlock(t.mcp_url, "MCP server URL"),
+        el("p", {}, el("a", { href: "/setup/coordinator-poll.py" }, "⬇️ coordinator-poll.py"), el("span", { class: "meta" }, " (wake-up probe, stdlib Python)"))),
     );
     out.classList.remove("hidden");
     load();
@@ -270,6 +302,17 @@ $("shared-btn").addEventListener("click", async () => {
   const off = state.hub.allow_shared_secret;
   if (off && !confirm("Turn the shared secret off? Workers that have not joined with a code are refused from their next connection.")) return;
   try { await api("/api/setup/shared", { allow: !off }); load(); } catch (e) { alert(e.message); }
+});
+
+$("invite-btn").addEventListener("click", async () => {
+  $("discord-err").textContent = "";
+  try {
+    const r = await api("/api/setup/discord_invite", {});
+    $("discord-out").replaceChildren(
+      r.message_content_intent ? "" : el("p", { class: "bad" }, "❌ Message Content Intent is off: turn it on in the Bot tab, or the bot cannot read your messages."),
+      el("p", {}, `Bot: ${r.name} · `, el("a", { href: r.invite_url, target: "_blank", rel: "noopener" }, "➕ Add it to a server")),
+      el("p", { class: "meta" }, "It asks only for: view channel, send messages, embed links, attach files, read message history."));
+  } catch (e) { $("discord-err").textContent = e.message; }
 });
 
 async function hubCall(body, path, render) {

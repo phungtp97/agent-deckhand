@@ -70,12 +70,11 @@ One always-on hub that every worker dials out to. It routes tasks to the worker 
 
 ```sh
 scripts/hub-install.sh personal --discord-channel <id> --discord-users <id>   # on the hub VM
-./deckhand hub token add --name muse --repos repo1,repo2                     # coordinator token
-WORKER_SECRET_FILE=~/.config/deckhand/worker.secret \
-  ./deckhand connect --url ws://<hub>:8700/worker --repos-root ~/code           # on each Mac
+./deckhand hub setup-link        # one-time link to the setup page: add workers (join codes), coordinator tokens, Discord invite
+./deckhand join http://<hub>:8701 <code>                                      # on each new Mac, from the setup page
 ```
 
-Setup, network and ACL: [`docs/HUB.md`](docs/HUB.md). Design: [`docs/hub-mcp-brief.md`](docs/hub-mcp-brief.md), [`docs/hub-flow.html`](docs/hub-flow.html). Tests: `.venv/bin/python -m unittest tests.test_hub`.
+Start here: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md). Reference (network, ACL, commands): [`docs/HUB.md`](docs/HUB.md). Design: [`docs/hub-mcp-brief.md`](docs/hub-mcp-brief.md), [`docs/hub-flow.html`](docs/hub-flow.html). Tests: `.venv/bin/python -m unittest tests.test_hub`.
 
 ---
 
