@@ -44,10 +44,25 @@ def clean_env(extra_keep: tuple[str, ...] = ()) -> dict[str, str]:
 
 
 def allowlist_from_env(allow: list[str] | None = None, repos_root: str | None = None, repo_map: dict[str, str] | None = None) -> RepoAllowlist:
-    allowed = list(allow or []) + [r for r in (os.environ.get("ALLOWED_REPOS") or "").split(",") if r.strip()]
-    root = repos_root or os.environ.get("REPOS_ROOT")
-    ws_root = os.environ.get("WORKSPACE_ROOT") or root
+    """`--allow-repo` takes a name (found under the repos root) or a path (~/code/app → name `app`).
+    With names but no repos root, ~/code is assumed when it exists."""
     rmap = dict(repo_map or {})
+    allowed = []
+    for r in list(allow or []) + [r for r in (os.environ.get("ALLOWED_REPOS") or "").split(",") if r.strip()]:
+        r = r.strip()
+        if "/" in r or r.startswith("~"):
+            path = os.path.realpath(os.path.expanduser(r))
+            name = os.path.basename(path.rstrip("/"))
+            rmap.setdefault(name, path)
+            allowed.append(name)
+        else:
+            allowed.append(r)
+    root = repos_root or os.environ.get("REPOS_ROOT")
+    if root:
+        root = os.path.expanduser(root)
+    elif allowed and any(a not in rmap for a in allowed) and os.path.isdir(os.path.expanduser("~/code")):
+        root = os.path.expanduser("~/code")
+    ws_root = os.environ.get("WORKSPACE_ROOT") or root
     for item in (os.environ.get("REPO_MAP") or "").split(","):
         if "=" in item:
             k, v = item.split("=", 1)
