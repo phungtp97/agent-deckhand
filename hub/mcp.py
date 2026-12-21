@@ -27,7 +27,7 @@ from worker.tools import MCP_TOOLS as WORKER_TOOLS
 
 SECRET_RE = re.compile(r"dh[ksj]_[A-Za-z0-9_-]{16,}|[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|-----BEGIN [A-Z ]*PRIVATE KEY")
 WAIT_DEFAULT_S, WAIT_MAX_S, WAIT_TICK_S, LISTEN_GRACE_S = 35.0, 40.0, 0.5, 60.0
-QUIET_TOOLS = {"inbox_wait", "inbox_next", "reply", "acknowledge", "progress", "initialize"}
+QUIET_TOOLS = {"inbox_peek", "inbox_wait", "inbox_next", "reply", "acknowledge", "progress", "initialize"}
 TOOL_ICONS = {"run": "▶️", "task_status": "🔎", "task_wait": "⏳", "task_log": "📜", "workers": "🖥️", "worker_status": "🖥️",
               "cancel": "⏹️", "retry": "🔁", "push": "⬆️"}
 

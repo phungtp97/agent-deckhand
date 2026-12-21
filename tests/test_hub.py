@@ -389,6 +389,8 @@ class BotUnit(unittest.TestCase):
         self.bot.handle_message({**self.msg("what is w1 doing?"), "id": "M9"})
         m.call("inbox_next", {}, ALL)
         n = len(self.rest.sent)
+        m.call("inbox_peek", {}, ALL)  # the wake-up hook polls with the same token: not shown
+        self.assertEqual(len(self.rest.sent), n)
         m.call("workers", {}, ALL)
         status = self.rest.sent[n]
         self.assertIn("Working on it", status[1]["content"])
