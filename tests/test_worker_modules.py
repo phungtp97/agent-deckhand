@@ -250,3 +250,14 @@ class TestConnectorSyncAndFailover(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AgentCommandUnit(unittest.TestCase):
+    def test_agy_prompt_attached_to_print(self):
+        from worker.delegate import build_agent_command
+        cmd = build_agent_command("agy", "/bin/agy", "--do things", model="m1")
+        self.assertEqual(cmd, ["/bin/agy", "--mode", "accept-edits", "--model", "m1", "--print=--do things"])
+
+
+if __name__ == "__main__":
+    unittest.main()

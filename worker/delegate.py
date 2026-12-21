@@ -40,10 +40,12 @@ def build_agent_command(agent: str, bin_path: str, prompt: str, model: str | Non
     """Build non-interactive edit command for the selected coding agent CLI."""
     ag = (agent or "").strip().lower()
     if ag == "agy":
-        cmd = [bin_path, "--print", "--mode", "accept-edits"]
+        # agy's --print takes the prompt as its value; attach it with "=" so it
+        # can't swallow the next flag or be read as one.
+        cmd = [bin_path, "--mode", "accept-edits"]
         if model:
             cmd.extend(["--model", model])
-        cmd.append(prompt)
+        cmd.append(f"--print={prompt}")
         return cmd
     if ag == "codex":
         cmd = [bin_path, "exec", "--full-auto"]
