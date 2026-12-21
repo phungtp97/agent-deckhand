@@ -2,6 +2,7 @@
 
 * `@bot run <repo> [agy|codex|claude] <prompt>` starts work directly (no coordinator).
 * `@bot status [task]`, `cancel <task>`, `workers`, `blocked`, `digest`, `help`.
+* `@bot control` posts the control panel (buttons; see hub/control.py).
 * `@bot update [check]` pulls the hub's new code (fast-forward only) and restarts the service.
 * Anything else goes to the coordinator inbox and is acknowledged at once.
 
@@ -20,6 +21,7 @@ import threading
 import time
 from typing import Any
 
+from hub.control import AlertWatch, ControlPanel, task_components
 from hub.core import HubState, NoWorker, PolicyError
 from hub.mcp import Notifier
 from hub.scheduler import digest, digest_text
@@ -30,6 +32,7 @@ MAX_ATTACH = 10 * 2**20  # Discord's default upload limit
 EDIT_EVERY_S = 3.0
 HELP = (
     "**deckhand hub**\n"
+    "🎛️ `control`: control panel with buttons (workers, repos, doctor, tasks, hub, add worker)\n"
     "`run <repo> [agy|codex|claude] <prompt>`: start a coding agent now\n"
     "`status [task]` · `cancel <task>` · `workers` · `blocked` · `digest`\n"
     "`update check` · `update`: pull the hub's new code and restart\n"
@@ -53,6 +56,8 @@ def parse_command(text: str) -> dict[str, Any]:
                 return {"cmd": "error", "error": "missing prompt"}
             return {"cmd": "run", "repo": repo, "agent": toks[1].lower(), "prompt": toks[2]}
         return {"cmd": "run", "repo": repo, "agent": "agy", "prompt": rest.strip()[len(repo):].strip()}
+    if h in ("control", "panel", "menu"):
+        return {"cmd": "control", "arg": ""}
     if h in ("status", "cancel", "workers", "blocked", "digest", "help", "update"):
         return {"cmd": h, "arg": rest.strip()}
     return {"cmd": "inbox", "text": t}
@@ -136,6 +141,8 @@ class DiscordHubBot(Notifier):
         self._update_lock = threading.Lock()
         self.restart_pending = False
         self.restart = lambda: os.kill(os.getpid(), signal.SIGTERM)  # the service manager starts us again
+        self.panel = ControlPanel(hub, rest, hub.cfg.discord_principal, lambda: self.restart())
+        self.alerts = AlertWatch(hub, self._post_alert) if (hub.cfg.discord or {}).get("alerts", True) else None
         hub.listeners.append(self._on_hub_event)
 
     # ---- Notifier ----------------------------------------------------------------------------
@@ -153,6 +160,10 @@ class DiscordHubBot(Notifier):
             r = self.rest.send_raw_payload(ch, payload, files=small if last and small else None, timeout_s=60.0)
             sent.append(str(r.get("id") or ""))
         return {"posted": True, "message_ids": sent}
+
+    def _post_alert(self, text: str, components: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        return self.rest.send_raw_payload(self.channel_id, {"content": text[:1990], "components": components or [],
+                                                            "allowed_mentions": {"parse": []}}, timeout_s=30.0)
 
     def post(self, text: str, channel_id: str | None = None, files: list[str] | None = None) -> dict[str, Any]:
         return self.rest.send_raw_payload(channel_id or self.channel_id, {"content": text[:1990], "allowed_mentions": {"parse": []}},
@@ -172,7 +183,7 @@ class DiscordHubBot(Notifier):
     def strip_mention(self, content: str) -> str:
         return re.sub(rf"<@!?{re.escape(self.me)}>", "", content or "").strip()
 
-    def handle_message(self, msg: dict[str, Any]) -> str | None:
+    def handle_message(self, msg: dict[str, Any]) -> str | dict[str, Any] | None:
         """Process one Discord message; returns the reply text (already posted by the caller)."""
         if not self.is_for_me(msg):
             return None
@@ -183,6 +194,8 @@ class DiscordHubBot(Notifier):
         cmd = c["cmd"]
         if cmd == "help":
             return HELP
+        if cmd == "control":
+            return self.panel.home()
         if cmd == "error":
             return f"⚠️ {c['error']}"
         if cmd == "run":
@@ -309,6 +322,7 @@ class DiscordHubBot(Notifier):
         msg_id = o.get("status_message_id")
         if not msg_id:
             r = self.rest.send_raw_payload(ch, {"content": progress_line(t)[:1990], "allowed_mentions": {"parse": []},
+                                                "components": task_components(t),
                                                 **({"message_reference": {"message_id": o["message_id"], "fail_if_not_exists": False}}
                                                    if o.get("message_id") else {})}, timeout_s=30.0)
             o["status_message_id"] = str(r.get("id") or "")
@@ -319,7 +333,7 @@ class DiscordHubBot(Notifier):
             if not (terminal or force) and now - self._last_edit.get(tid, 0) < EDIT_EVERY_S:
                 return
             self._last_edit[tid] = now
-            self.rest.edit_raw_payload(ch, msg_id, {"content": progress_line(t)[:1990]})
+            self.rest.edit_raw_payload(ch, msg_id, {"content": progress_line(t)[:1990], "components": task_components(t)})
         if terminal and not o.get("final_posted"):
             o["final_posted"] = True
             self.hub.store.update_task(tid, origin=o)
@@ -355,11 +369,9 @@ class DiscordHubBot(Notifier):
         try:
             out = await asyncio.to_thread(self.handle_message, msg)
             if out:
-                await asyncio.to_thread(self.rest.send_raw_payload, str(msg.get("channel_id")), {
-                    "content": out[:1990],
-                    "message_reference": {"message_id": str(msg.get("id")), "fail_if_not_exists": False},
-                    "allowed_mentions": {"parse": []},
-                }, None, 30.0)
+                body = dict(out) if isinstance(out, dict) else {"content": out[:1990], "allowed_mentions": {"parse": []}}
+                body["message_reference"] = {"message_id": str(msg.get("id")), "fail_if_not_exists": False}
+                await asyncio.to_thread(self.rest.send_raw_payload, str(msg.get("channel_id")), body, None, 30.0)
                 sent_at = _discord_ts(msg.get("timestamp"))
                 if sent_at:
                     await asyncio.to_thread(self.hub.store.latency, "discord_ack_s", time.time() - sent_at, str(msg.get("id")))
@@ -377,6 +389,11 @@ class DiscordHubBot(Notifier):
                 await asyncio.to_thread(self.nudge_check)
             except Exception:
                 pass
+            if self.alerts:
+                try:
+                    await asyncio.to_thread(self.alerts.tick)
+                except Exception as e:
+                    print(json.dumps({"event": "alert_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
 
     async def run(self) -> None:
         import websockets
@@ -421,6 +438,8 @@ class DiscordHubBot(Notifier):
                                 asyncio.ensure_future(asyncio.to_thread(self.announce_restart))
                             elif ev == "MESSAGE_CREATE":
                                 asyncio.ensure_future(self._on_message(d))
+                            elif ev == "INTERACTION_CREATE" and d.get("type") == 3:
+                                asyncio.ensure_future(asyncio.to_thread(self.panel.handle_interaction, d, self.allowed))
             except asyncio.CancelledError:
                 break
             except Exception as e:

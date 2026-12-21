@@ -35,7 +35,7 @@ from hub.store import Store  # noqa: E402
 SECRET = secrets.token_hex(24)
 ALL = Principal("test")
 CAPS = {
-    "task_kinds": ["tool.call", "agent.run", "sleep"],
+    "task_kinds": ["tool.call", "agent.run", "sleep", "worker.control"],
     "worker_tools": ["repo_read", "android_screenshot", "android_boot", "delegate_agent"],
     "coding_agents": ["agy"],
     "android": {"devices": 0, "avds": 0},
@@ -204,7 +204,7 @@ class HubUnit(unittest.TestCase):
 
 class FakeRest:
     def __init__(self):
-        self.sent, self.edits, self.n = [], [], 0
+        self.sent, self.edits, self.responses, self.n = [], [], [], 0
 
     def send_raw_payload(self, ch, payload, files=None, timeout_s=None):
         self.n += 1
@@ -214,6 +214,10 @@ class FakeRest:
     def edit_raw_payload(self, ch, mid, payload):
         self.edits.append((ch, mid, payload))
         return {"id": mid}
+
+    def respond_interaction(self, iid, itok, rtype, data=None):
+        self.responses.append((rtype, data or {}))
+        return {}
 
 
 class BotUnit(unittest.TestCase):
@@ -349,6 +353,34 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
 
     async def registered(self, wid):
         return await self.until(lambda: (self.hub.store.worker(wid) or {}).get("caps", {}).get("task_kinds"))
+
+    async def test_worker_control_actions(self):
+        self.spawn("mac-b")
+        kinds = await self.registered("mac-b")
+        self.assertIn("worker.control", kinds)
+        git_repo_dirty = os.path.join(self.repos, "demo", "WIP.txt")
+        with open(git_repo_dirty, "w") as f:
+            f.write("wip")
+        subprocess.run(["git", "-C", os.path.join(self.repos, "demo"), "add", "WIP.txt"], check=True)
+        out = {}
+        for action in ("doctor", "repos", "cleanup"):
+            t = await asyncio.to_thread(self.hub.state.submit, "worker.control", {"action": action}, ALL,
+                                        worker_id="mac-b", control=True)
+            t = await self.until(lambda: self.done(t["task_id"]))
+            self.assertEqual(t["status"], "succeeded", (action, t["result"]))
+            out[action] = t["result"]
+        names = {c["name"]: c for c in out["doctor"]["checks"]}
+        self.assertTrue(names["git"]["ok"])
+        self.assertTrue(names["agent agy"]["ok"], names["agent agy"])
+        repos = {r["name"]: r for r in out["repos"]["repos"]}
+        self.assertEqual(repos["demo"]["branch"], "main")
+        self.assertEqual(repos["demo"]["dirty"], 1)
+        self.assertIn("init", repos["demo"]["last"])
+        self.assertIn("freed_mib", out["cleanup"])
+        from hub.control import ControlPanel
+
+        p = ControlPanel(self.hub.state, None, lambda: ALL, lambda: None)
+        self.assertIn("✏️ **demo**", p.render_result("mac-b", "repos", out["repos"])["content"])
 
     async def test_agent_run_tool_call_and_guards(self):
         self.spawn("mac-b")
@@ -537,3 +569,108 @@ class SelfUpdateUnit(unittest.TestCase):
         bot.announce_restart()
         self.assertIn("back on", rest.sent[-1][1]["content"])
         self.assertEqual(st.store.meta_get("restart_notice", ""), "")
+
+
+class ControlUnit(unittest.TestCase):
+    """Discord control panel: views, auth, drain, confirm, slow worker actions, alerts."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.cfg = cfg_for(self.tmp)
+        self.state = HubState(self.cfg, Store(":memory:"), SECRET)
+        self.rest = FakeRest()
+        self.bot = DiscordHubBot(self.state, self.rest, "C1", ["U1"])
+        self.bot.me = "BOT"
+        self.panel = self.bot.panel
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def click(self, cid, user="U1", values=None):
+        d = {"id": "I1", "token": "tok", "type": 3, "channel_id": "C1", "message": {"id": "M9"},
+             "member": {"user": {"id": user}}, "data": {"custom_id": "dh:" + cid, **({"values": values} if values else {})}}
+        self.panel.handle_interaction(d, self.bot.allowed)
+        return self.rest.responses[-1]
+
+    def ids(self, v):
+        return [c.get("custom_id") for row in v["components"] for c in row["components"]]
+
+    def test_panel_views_and_auth(self):
+        home = self.bot.handle_message({"id": "M1", "channel_id": "C1", "guild_id": "G", "content": "<@BOT> control",
+                                        "author": {"id": "U1"}, "mentions": [{"id": "BOT"}]})
+        self.assertIn("deckhand control", home["content"])
+        self.assertTrue(all(len(r["components"]) <= 5 for r in home["components"]))
+        self.assertIn("dh:workers", self.ids(home))
+        rtype, data = self.click("workers", user="stranger")
+        self.assertEqual((rtype, data["flags"]), (4, 64))  # ephemeral refusal
+        online(self.state, "mac-b")
+        rtype, data = self.click("workers")
+        self.assertEqual(rtype, 7)
+        self.assertIn("mac-b", data["content"])
+        self.assertIn("dh:w:mac-b", self.ids(data))
+        for cid in ("w:mac-b", "wand:mac-b", "tasks", "blocked", "hub", "install", "home"):
+            self.assertEqual(self.click(cid)[0], 7, cid)
+        self.assertNotIn(SECRET, self.click("install")[1]["content"])
+
+    def test_drain_resume_and_task_actions(self):
+        online(self.state, "mac-b")
+        self.assertIn("Paused", self.click("wdrain:mac-b")[1]["content"])
+        with self.assertRaises(NoWorker):
+            self.state.submit("agent.run", {"repo": "demo", "prompt": "x"}, ALL)
+        self.click("wresume:mac-b")
+        t = self.state.submit("agent.run", {"repo": "demo", "prompt": "x"}, ALL)
+        tid = t["task_id"]
+        self.state.store.add_event(tid, "mac-b", "log", {"message": "hello from the agent"})
+        rtype, data = self.click("tlog:" + tid)
+        self.assertEqual((rtype, data["flags"]), (4, 64))
+        self.assertIn("hello from the agent", data["content"])
+        rtype, data = self.click("task", values=[tid])
+        self.assertIn("dh:tcancel:" + tid, self.ids(data))
+        self.assertIn("dh:cfm:tcancel:" + tid, self.ids(self.click("tcancel:" + tid)[1]))
+        self.assertEqual(self.state.store.task(tid)["status"], "dispatched")  # nothing happens before confirming
+        self.click("cfm:tcancel:" + tid)
+        self.assertEqual(self.state.store.task(tid)["status"], "cancelled")
+        rtype, data = self.click("trerun:" + tid)
+        self.assertIn("Re-run", data["content"])
+        self.assertEqual(len(self.state.store.tasks(limit=10)), 2)
+
+    def test_worker_control_is_panel_only(self):
+        online(self.state, "mac-b")
+        with self.assertRaises(PolicyError):
+            self.state.submit("worker.control", {"action": "update"}, ALL, worker_id="mac-b")
+
+    def test_slow_action_edits_message_when_done(self):
+        online(self.state, "mac-b")
+        rtype, data = self.click("wdoc:mac-b")
+        self.assertIn("Checking", data["content"])
+        t = self.state.store.tasks(limit=1)[0]
+        self.assertEqual((t["kind"], t["params"]["action"]), ("worker.control", "doctor"))
+        self.state.store.update_task(t["task_id"], status="succeeded", result={
+            "ok": False, "checks": [{"name": "tmux", "ok": False, "detail": "not on PATH"},
+                                    {"name": "agent agy", "ok": True, "detail": "1.0"}]})
+        end = time.time() + 5
+        while not self.rest.edits and time.time() < end:
+            time.sleep(0.1)
+        content = self.rest.edits[-1][2]["content"]
+        self.assertIn("❌ **tmux** not on PATH", content)
+        self.assertIn("✅ **agent agy**", content)
+
+    def test_alerts(self):
+        self.state.store.meta_set("alert:update_checked", str(time.time()))  # no git fetch in tests
+        aw = self.bot.alerts
+        self.state.store.upsert_worker("mac-b", online=0, caps=CAPS, last_seen=time.time() - 3600)
+        self.assertEqual(len(aw.tick()), 1)
+        self.assertEqual(aw.tick(), [])  # once per offline period
+        self.state.store.upsert_worker("mac-b", online=1, last_seen=time.time())
+        self.assertIn("back online", aw.tick()[0])
+        self.assertIn("dh:home", self.ids({"components": self.rest.sent[-1][1]["components"]}))
+
+    def test_progress_message_has_buttons(self):
+        online(self.state, "mac-b")
+        self.bot.handle_message({"id": "M1", "channel_id": "C1", "guild_id": "G", "content": "<@BOT> run demo fix it",
+                                 "author": {"id": "U1"}, "mentions": [{"id": "BOT"}]})
+        t = self.state.store.tasks(limit=1)[0]
+        self.bot.task_update("task.created", t["task_id"])
+        comps = self.rest.sent[-1][1]["components"]
+        self.assertIn("dh:tlog:" + t["task_id"], self.ids({"components": comps}))
+

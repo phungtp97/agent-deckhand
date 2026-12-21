@@ -121,6 +121,7 @@ def cmd_start(a: argparse.Namespace) -> int:
                             d.get("allowed_user_ids") or [], token, cfg.coordinator_nudge_after_s)
         hub.notifier = bot
         hub.mcp.notifier = bot
+        bot.panel.cleanup_artifacts = hub.cleanup_artifacts
 
     async def main():
         loop = asyncio.get_running_loop()

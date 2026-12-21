@@ -89,6 +89,31 @@ xfarm profile: run `scripts/hub-install.sh xfarm`. Everything stays on 127.0.0.1
 - `update check` lists new commits for the hub's branch. `update` fast-forwards, checks that the new code imports (and rolls back if it doesn't), then restarts the service; the bot says when it is back. Over SSH: `./deckhand hub update` then `sudo systemctl restart deckhand-hub`.
 - Anything else goes to the coordinator inbox. You get an instant "Got it (#id)". If the coordinator hasn't checked in for 10 min, the bot says so instead of leaving you guessing.
 
+**Control panel** (`@bot control`)
+
+One message with buttons, re-rendered in place (⬅️ Back returns). It works without the coordinator:
+
+- 🖥️ **Workers**: online/offline, then per worker:
+  - CPU, RAM and disk; agents, tmux, Android and Flutter; repos; running tasks;
+  - 📁 **Repos**: branch, uncommitted changes, last commit, `deckhand/*` branches;
+  - 🩺 **Doctor**: git, tmux, agents, adb and disk checks;
+  - 📱 **Android**: devices, and 📸 **Screenshot**;
+  - ⏸️ **Pause** / ▶️ **Resume**: stop or restart taking new tasks;
+  - ⬆️ **Update**: fast-forward and restart the worker service;
+  - 🧹 **Cleanup**: close finished tmux sessions, delete old logs and artifacts.
+- 📋 **Tasks** / ⚠️ **Blocked**: open a task, then 📜 **Log** (only you see it), 🛑 **Cancel**, 🔁 **Re-run** or ✅ **Unblock**. Task progress messages carry the same buttons.
+- 🏠 **Hub**: version, uptime, coordinator, disk, artifacts and latency, plus 🔍 **Check update**, ⬆️ **Update hub** and 🧹 **Clean artifacts**.
+- 📦 **Add worker**: the install commands with this hub's name filled in. The secret is never posted.
+
+Cancel and updates ask for confirmation. Clicks from anyone else get an ephemeral refusal.
+
+The bot also posts alerts by itself:
+- a worker offline for more than 10 minutes, and when it is back;
+- low disk on the hub or on a worker;
+- a new hub version, checked every 6 h.
+
+Turn alerts off with `"alerts": false` in the `discord` section of `hub.json`.
+
 **A running agent**
 
 - Each `agent.run` runs in tmux on the worker: `tmux -L deckhand attach -t dh-<task>`.

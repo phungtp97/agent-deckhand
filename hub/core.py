@@ -17,6 +17,7 @@ from hub.store import TERMINAL, Store
 
 KINDS = frozenset({"tool.call", "agent.run", "sdlc.run", "compute.run", "mcp.call", "mcp.sequence", "bug.annotate"})
 TEST_KINDS = frozenset({"sleep"})
+CONTROL_KINDS = frozenset({"worker.control"})  # only the control panel submits these, never MCP
 
 # Which worker tools need which capability (see worker/tools.py).
 _ANDROID_TOOLS = ("android_",)
@@ -125,6 +126,7 @@ Listener = Callable[[str, dict[str, Any], dict[str, Any]], None]  # (event, task
 
 class HubState:
     def __init__(self, cfg: HubConfig, store: Store, secret: str):
+        self.started_at = time.time()
         self.cfg = cfg
         self.store = store
         self.secret = secret
@@ -311,8 +313,9 @@ class HubState:
         worker_id: str | None = None,
         origin: dict[str, Any] | None = None,
         queue: bool = False,
+        control: bool = False,
     ) -> dict[str, Any]:
-        allowed = KINDS | (TEST_KINDS if self.cfg.allow_test_kinds else frozenset())
+        allowed = KINDS | (TEST_KINDS if self.cfg.allow_test_kinds else frozenset()) | (CONTROL_KINDS if control else frozenset())
         if kind not in allowed:
             raise PolicyError(f"kind '{kind}' is not allowed")
         repo, branch = task_repo(kind, params), task_branch(kind, params)
@@ -368,6 +371,9 @@ class HubState:
         fits = []
         reasons = []
         for w in online:
+            if self.is_drained(w["worker_id"]):
+                reasons.append(f"{w['worker_id']}: paused (drain)")
+                continue
             ok, why = worker_fits(w["caps"] or {}, req)
             if ok:
                 fits.append(w)
@@ -464,6 +470,12 @@ class HubState:
         return newly
 
     # ---- views -------------------------------------------------------------------------------
+    def is_drained(self, wid: str) -> bool:
+        return self.store.meta_get(f"drain:{wid}", "") == "1"
+
+    def set_drained(self, wid: str, on: bool) -> None:
+        self.store.meta_set(f"drain:{wid}", "1" if on else "")
+
     def workers_view(self) -> list[dict[str, Any]]:
         out = []
         for w in self.store.workers():
@@ -475,6 +487,10 @@ class HubState:
                     "online": bool(w["online"]),
                     "last_seen": w["last_seen"],
                     "hostname": c.get("hostname"),
+                    "os": c.get("os"),
+                    "tmux": c.get("tmux"),
+                    "worker_version": c.get("worker_version"),
+                    "drained": self.is_drained(w["worker_id"]),
                     "coding_agents": c.get("coding_agents") or [],
                     "android": c.get("android") or {},
                     "flutter": bool(c.get("flutter")),

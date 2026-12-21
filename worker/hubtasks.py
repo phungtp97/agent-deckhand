@@ -132,6 +132,20 @@ class HubToolbox:
         arts = [p for p in dict.fromkeys(paths) if os.path.realpath(p).startswith(art_root + os.sep) and p.lower().endswith(_MEDIA)]
         return not res.get("isError"), res, arts
 
+    # ---- worker.control (Discord control panel) ----------------------------------------------
+    def control(self, action: str) -> dict[str, Any]:
+        from worker import control
+
+        if action == "doctor":
+            return control.doctor(self.allowlist, self.logs_dir)
+        if action == "repos":
+            return control.repos(self.allowlist)
+        if action == "update":
+            return control.update()
+        if action == "cleanup":
+            return control.cleanup(self.logs_dir, getattr(self.manager, "artifacts_dir", None))
+        return {"error": f"unknown control action '{action}'"}
+
     # ---- agent.run ---------------------------------------------------------------------------
     def prepare_agent(self, tid: str, params: dict[str, Any]) -> dict[str, Any]:
         agent = (params.get("agent") or "agy").strip().lower()

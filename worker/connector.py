@@ -304,6 +304,7 @@ class Worker:
                 "stream.stop",
                 "tool.call",
                 "agent.run",
+                "worker.control",
             ],
             "compute_presets": sorted(COMPUTE_PRESETS),
             "rpc_methods": ["mcp.list_tools", "mcp.call", "worker.status"],
@@ -647,6 +648,10 @@ class Worker:
                 result = await self.toolbox.run_agent(tid, params, self.emit, asyncio.sleep)
                 if not result.get("ok"):
                     status = "failed"
+            elif kind == "worker.control":
+                result = await asyncio.to_thread(self.toolbox.control, params.get("action", ""))
+                if result.get("error"):
+                    status = "failed"
             elif kind == "stream.start":
                 result = await self._stream_start(params)
             elif kind == "stream.stop":
@@ -662,6 +667,10 @@ class Worker:
         self.tasks.pop(tid, None)
         self.finished[tid] = status
         await self.emit("task.result", task_id=tid, status=status, result=result)
+        if kind == "worker.control" and isinstance(result, dict) and result.get("restart"):
+            await self.log("info", "restarting to load the updated code")
+            await asyncio.sleep(3)  # let the result reach the hub; the service manager starts us again
+            os._exit(0)
 
     async def _stream_start(self, p: dict):
         display = p["display"]

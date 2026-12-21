@@ -1,0 +1,579 @@
+"""Discord control panel: `@bot control` posts a message with buttons; clicks re-render it in place.
+
+Everything here works without the coordinator. Views: home, workers, one worker (info, repos,
+doctor, Android, drain/resume, update, cleanup), tasks, one task (log, cancel, re-run, unblock),
+blocked, hub (health, update, artifact cleanup) and the worker install guide.
+
+Clicks arrive as gateway INTERACTION_CREATE events, so the hub needs no public endpoint. Each click
+is checked against the allowed Discord user ids. Fast views answer with UPDATE_MESSAGE (type 7);
+slow ones (anything that asks a worker) first show "⏳ …", then edit the message when done.
+Destructive actions (cancel, update) ask for confirmation first.
+
+`AlertWatch` posts on its own: a worker offline for 10 min (and back), low disk on the hub or a
+worker, and a new hub version.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+from typing import Any, Callable
+
+from hub.core import TERMINAL, HubState, NoWorker, PolicyError
+
+PREFIX = "dh:"
+UPDATE_MESSAGE, CHANNEL_MESSAGE, DEFERRED_UPDATE = 7, 4, 6
+EPHEMERAL = 64
+PRIMARY, SECONDARY, SUCCESS, DANGER = 1, 2, 3, 4
+STATUS_ICON = {"queued": "⏳", "dispatched": "📤", "running": "⚙️", "resuming": "🔌", "succeeded": "✅", "failed": "❌",
+               "cancelled": "🛑", "blocked_quota": "🪫"}
+SLOW_TIMEOUT_S = {"doctor": 90, "repos": 60, "cleanup": 60, "update": 420, "screenshot": 90}
+
+
+# ---- small helpers -------------------------------------------------------------------------------
+def ago(ts: float | None) -> str:
+    if not ts:
+        return "never"
+    s = max(0, int(time.time() - float(ts)))
+    if s < 90:
+        return f"{s}s ago"
+    if s < 5400:
+        return f"{s // 60} min ago"
+    if s < 172800:
+        return f"{s // 3600} h ago"
+    return f"{s // 86400} d ago"
+
+
+def dur(s: float) -> str:
+    s = int(s)
+    return f"{s // 86400}d {s % 86400 // 3600}h" if s >= 86400 else f"{s // 3600}h {s % 3600 // 60}m" if s >= 3600 else f"{s // 60}m"
+
+
+def button(label: str, cid: str, emoji: str = "", style: int = SECONDARY, disabled: bool = False) -> dict[str, Any]:
+    b: dict[str, Any] = {"type": 2, "style": style, "label": label[:80], "custom_id": (PREFIX + cid)[:100]}
+    if emoji:
+        b["emoji"] = {"name": emoji}
+    if disabled:
+        b["disabled"] = True
+    return b
+
+
+def rows(*buttons: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Pack buttons into action rows of 5 (Discord allows 5 rows)."""
+    bs = [b for b in buttons if b]
+    return [{"type": 1, "components": bs[i:i + 5]} for i in range(0, min(len(bs), 25), 5)]
+
+
+def select(cid: str, placeholder: str, options: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"type": 1, "components": [{"type": 3, "custom_id": PREFIX + cid, "placeholder": placeholder,
+                                       "options": options[:25], "min_values": 1, "max_values": 1}]}
+
+
+def back(to: str = "home") -> dict[str, Any]:
+    return button("Back", to, "⬅️")
+
+
+def view(content: str, components: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    return {"content": content[:1990], "components": components or [], "allowed_mentions": {"parse": []}}
+
+
+def _short_os(os_str: str | None) -> str:
+    s = (os_str or "").lower()
+    return "🍎 macOS" if "mac" in s or "darwin" in s else "🐧 Linux" if "linux" in s else "💻 " + (os_str or "?")[:20]
+
+
+def tailnet_name() -> str:
+    try:
+        r = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=5)
+        return str(json.loads(r.stdout)["Self"]["DNSName"]).rstrip(".")
+    except Exception:
+        return ""
+
+
+def _dir_size(path: str) -> int:
+    total = 0
+    for root, _, names in os.walk(path):
+        for n in names:
+            try:
+                total += os.path.getsize(os.path.join(root, n))
+            except OSError:
+                pass
+    return total
+
+
+def task_components(t: dict[str, Any]) -> list[dict[str, Any]]:
+    """Buttons under a task's live progress message."""
+    tid = t["task_id"]
+    live = t["status"] not in TERMINAL
+    return rows(
+        button("Log", f"tlog:{tid}", "📜"),
+        button("Cancel", f"tcancel:{tid}", "🛑", DANGER) if live else None,
+        button("Re-run", f"trerun:{tid}", "🔁", SUCCESS) if (not live and t["kind"] == "agent.run") else None,
+        button("Unblock", f"tunblock:{tid}", "✅", SUCCESS) if t.get("blocked_reason") else None,
+    )
+
+
+# ---- the panel -----------------------------------------------------------------------------------
+class ControlPanel:
+    def __init__(self, hub: HubState, rest, principal_fn: Callable[[], Any], restart_fn: Callable[[], None],
+                 cleanup_artifacts: Callable[[], int] | None = None):
+        self.hub = hub
+        self.rest = rest
+        self.principal = principal_fn
+        self.restart = restart_fn
+        self.cleanup_artifacts = cleanup_artifacts
+        self._busy: set[str] = set()
+        self._busy_lock = threading.Lock()
+
+    # ---- views ---------------------------------------------------------------------------
+    def home(self) -> dict[str, Any]:
+        ws = self.hub.workers_view()
+        on = sum(1 for w in ws if w["online"])
+        active = self.hub.store.active_tasks()
+        blocked = self.hub.blocked()
+        inbox = len(self.hub.store.inbox_waiting())
+        last = float(self.hub.store.meta_get("coordinator_last_poll", "0") or 0)
+        text = (
+            "🎛️ **deckhand control**\n"
+            f"🖥️ Workers: **{on}** online / {len(ws)}\n"
+            f"⚙️ Running: **{len(active)}** · ⚠️ Blocked: **{len(blocked)}**\n"
+            f"🧭 Coordinator: {('last check ' + ago(last)) if last else 'not connected'} · 📨 Inbox: {inbox}\n"
+            f"🕒 Updated {time.strftime('%H:%M:%S')}"
+        )
+        return view(text, rows(
+            button("Workers", "workers", "🖥️", PRIMARY), button("Tasks", "tasks", "📋", PRIMARY),
+            button(f"Blocked ({len(blocked)})", "blocked", "⚠️", DANGER if blocked else SECONDARY),
+            button("Hub", "hub", "🏠"), button("Add worker", "install", "📦"),
+            button("Refresh", "home", "🔄"),
+        ))
+
+    def workers(self) -> dict[str, Any]:
+        ws = self.hub.workers_view()
+        if not ws:
+            return view("🖥️ **Workers**\nNo worker has connected yet. Use 📦 **Add worker**.",
+                        rows(button("Add worker", "install", "📦", PRIMARY), back()))
+        lines = ["🖥️ **Workers**"]
+        for w in ws:
+            dot = "🟢" if w["online"] else "⚫"
+            extra = " · ⏸️ paused" if w["drained"] else ""
+            dev = (w["android"] or {}).get("devices", 0)
+            lines.append(f"{dot} **{w['worker_id']}** · {_short_os(w.get('os'))} · 🤖 {','.join(w['coding_agents']) or '—'}"
+                         f" · 📱 {dev} · ⚙️ {len(w['active_tasks'])}{extra}"
+                         + ("" if w["online"] else f" · seen {ago(w['last_seen'])}"))
+        btns = [button(w["worker_id"], f"w:{w['worker_id']}", "🟢" if w["online"] else "⚫") for w in ws[:20]]
+        return view("\n".join(lines), rows(*btns, back()))
+
+    def worker(self, wid: str, note: str = "") -> dict[str, Any]:
+        w = next((x for x in self.hub.workers_view() if x["worker_id"] == wid), None)
+        if not w:
+            return view(f"❓ unknown worker `{wid}`", rows(back("workers")))
+        r = w["resources"] or {}
+        a = w["android"] or {}
+        mem = f"{r.get('mem_cgroup_current_mib', 0) / 1024:.1f}/{r.get('mem_limit_mib', 0) / 1024:.1f} GiB" if r.get("mem_limit_mib") else "?"
+        repos = w["repos"] if isinstance(w["repos"], str) else (", ".join(w["repos"][:12]) or "none")
+        text = (
+            f"{'🟢' if w['online'] else '⚫'} **{wid}**{' · ⏸️ paused (no new tasks)' if w['drained'] else ''}\n"
+            f"💻 {w.get('hostname') or '?'} · {_short_os(w.get('os'))}\n"
+            f"📊 CPU {r.get('cpu_percent', '?')}% · load {round(float(r.get('load1') or 0), 1)} · 🧠 RAM {mem} · 💾 {r.get('disk_free_gib', '?')} GiB free\n"
+            f"🤖 Agents: {', '.join(w['coding_agents']) or 'none'} · 🪟 tmux {'✅' if w.get('tmux') else '❌'}\n"
+            f"📱 Android: {'SDK ✅' if a.get('sdk') else 'SDK ❌'} · {a.get('devices', 0)} device(s) · {a.get('avds', 0)} AVD(s) · 🐦 Flutter {'✅' if w['flutter'] else '❌'}\n"
+            f"📁 Repos: {repos}\n"
+            f"⚙️ Running: {', '.join(f'`{t}`' for t in w['active_tasks']) or 'nothing'}\n"
+            f"👀 Last seen {ago(w['last_seen'])}"
+        )
+        if note:
+            text += f"\n\n{note}"
+        on = w["online"]
+        return view(text, rows(
+            button("Repos", f"wrepos:{wid}", "📁", disabled=not on), button("Doctor", f"wdoc:{wid}", "🩺", disabled=not on),
+            button("Android", f"wand:{wid}", "📱"),
+            button("Resume" if w["drained"] else "Pause", f"{'wresume' if w['drained'] else 'wdrain'}:{wid}",
+                   "▶️" if w["drained"] else "⏸️"),
+            button("Update", f"wupd:{wid}", "⬆️", disabled=not on), button("Cleanup", f"wclean:{wid}", "🧹", disabled=not on),
+            button("Refresh", f"w:{wid}", "🔄"), back("workers"),
+        ))
+
+    def android(self, wid: str) -> dict[str, Any]:
+        w = next((x for x in self.hub.workers_view() if x["worker_id"] == wid), None)
+        if not w:
+            return view(f"❓ unknown worker `{wid}`", rows(back("workers")))
+        a = w["android"] or {}
+        text = (f"📱 **Android on {wid}**\n"
+                f"SDK: {'✅' if a.get('sdk') else '❌ not found'}\n"
+                f"🔌 Devices online: **{a.get('devices', 0)}** · 🧪 AVDs: {a.get('avds', 0)}")
+        can = bool(w["online"] and a.get("devices"))
+        return view(text + ("" if can else "\n_Screenshot needs a connected device or a running emulator._"),
+                    rows(button("Screenshot", f"wshot:{wid}", "📸", PRIMARY, disabled=not can), back(f"w:{wid}")))
+
+    def tasks(self) -> dict[str, Any]:
+        ts = self.hub.store.tasks(limit=12)
+        if not ts:
+            return view("📋 **Tasks**\nNo tasks yet.", rows(back()))
+        lines = ["📋 **Recent tasks**"]
+        opts = []
+        for t in ts:
+            what = (t.get("repo") or (t.get("params") or {}).get("name") or (t.get("params") or {}).get("action") or t["kind"])
+            icon = STATUS_ICON.get(t["status"], "•")
+            lines.append(f"{icon} `{t['task_id']}` {what} · {t['status']} · {t.get('worker_id') or '—'} · {ago(t['created_at'])}")
+            opts.append({"label": f"{t['task_id']} · {what}"[:100], "value": t["task_id"],
+                         "description": f"{t['status']} · {ago(t['created_at'])}"[:100], "emoji": {"name": icon}})
+        return view("\n".join(lines), [select("task", "🔎 Open a task…", opts), *rows(button("Refresh", "tasks", "🔄"), back())])
+
+    def task(self, tid: str, note: str = "") -> dict[str, Any]:
+        from hub.discord import progress_line
+
+        t = self.hub.store.task(tid)
+        if not t:
+            return view(f"❓ unknown task `{tid}`", rows(back("tasks")))
+        p = t.get("params") or {}
+        text = progress_line(t)
+        if t["kind"] == "agent.run":
+            text += f"\n📝 {str(p.get('prompt', ''))[:300]}"
+        text += f"\n🕒 created {ago(t['created_at'])}" + (f" · finished {ago(t['finished_at'])}" if t.get("finished_at") else "")
+        if note:
+            text += f"\n\n{note}"
+        live = t["status"] not in TERMINAL
+        return view(text, rows(
+            button("Log", f"tlog:{tid}", "📜", PRIMARY),
+            button("Cancel", f"tcancel:{tid}", "🛑", DANGER) if live else None,
+            button("Re-run", f"trerun:{tid}", "🔁", SUCCESS) if (not live and t["kind"] == "agent.run") else None,
+            button("Unblock", f"tunblock:{tid}", "✅", SUCCESS) if t.get("blocked_reason") else None,
+            button("Refresh", f"t:{tid}", "🔄"), back("tasks"),
+        ))
+
+    def blocked(self) -> dict[str, Any]:
+        b = self.hub.blocked()
+        if not b:
+            return view("⚠️ **Blocked**\n🎉 Nothing is blocked.", rows(back()))
+        lines = ["⚠️ **Needs attention**"]
+        opts = []
+        for t in b[:15]:
+            lines.append(f"• `{t['task_id']}` {t.get('repo') or t['kind']}: {str(t['blocked_reason'])[:160]} ({ago(t['blocked_at'])})")
+            opts.append({"label": f"{t['task_id']} · {t.get('repo') or t['kind']}"[:100], "value": t["task_id"],
+                         "description": str(t["blocked_reason"])[:100], "emoji": {"name": "⚠️"}})
+        return view("\n".join(lines), [select("task", "🔎 Open a task…", opts), *rows(button("Refresh", "blocked", "🔄"), back())])
+
+    def hub_view(self, note: str = "") -> dict[str, Any]:
+        from hub import selfupdate
+
+        st = self.hub.store
+        ws = self.hub.workers_view()
+        last = float(st.meta_get("coordinator_last_poll", "0") or 0)
+        data = self.hub.cfg.data_dir
+        du = shutil.disk_usage(data)
+        art = _dir_size(os.path.join(data, "artifacts")) / 2**20
+        lat = st.latency_summary(7)
+        latl = " · ".join(f"{k.split(':')[0].replace('_s', '')} {v['p50']:.0f}s" for k, v in list(lat.items())[:4]) or "no data yet"
+        scheds = st.q("SELECT COUNT(*) AS n FROM schedules WHERE enabled=1")[0]["n"]
+        text = (
+            "🏠 **Hub**\n"
+            f"🏷️ Version: `{selfupdate.version()}` · ⏱️ up {dur(time.time() - self.hub.started_at)}\n"
+            f"🖥️ Workers {sum(1 for w in ws if w['online'])}/{len(ws)} · ⚙️ running {len(st.active_tasks())} · ⚠️ blocked {len(self.hub.blocked())}\n"
+            f"🧭 Coordinator: {('last check ' + ago(last)) if last else 'not connected'} · 📨 inbox {len(st.inbox_waiting())}\n"
+            f"🌐 Public /mcp: {'on' if self.hub.cfg.public_mcp else 'off'} · ⏰ schedules {scheds}\n"
+            f"💾 Disk {du.free / 2**30:.1f} GiB free ({du.free * 100 // max(du.total, 1)}%) · 📎 artifacts {art:.0f} MiB\n"
+            f"📈 p50: {latl}"
+        )
+        if note:
+            text += f"\n\n{note}"
+        return view(text, rows(
+            button("Check update", "hcheck", "🔍"), button("Update hub", "hupd", "⬆️", PRIMARY),
+            button("Clean artifacts", "hclean", "🧹"), button("Refresh", "hub", "🔄"), back(),
+        ))
+
+    def install(self) -> dict[str, Any]:
+        from hub import selfupdate
+
+        host = tailnet_name() or self.hub.cfg.bind
+        try:
+            remote = subprocess.run(["git", "-C", selfupdate.ROOT, "remote", "get-url", "origin"],
+                                    capture_output=True, text=True, timeout=5).stdout.strip()
+        except Exception:
+            remote = ""
+        remote = remote or "<agent-deckhand repo url>"
+        text = (
+            "📦 **Add a worker** (Mac or Linux)\n"
+            "1️⃣ Install Tailscale and sign in to the same tailnet\n"
+            "2️⃣ Get the code:\n"
+            f"```\ngit clone {remote} ~/agent-deckhand && cd ~/agent-deckhand\n```"
+            "3️⃣ Install as a service (copies the worker secret from the hub over Tailscale SSH):\n"
+            f"```\nscripts/worker-install.sh --hub {host} --worker-id <name> --allow-repo ~/code/<repo>\n```"
+            "4️⃣ Come back and press 🖥️ **Workers**\n\n"
+            "🔐 The secret is never posted here.\n"
+            "⚠️ Personal repos only; never point it at work repos.\n"
+            "🛠️ Agents (agy/codex/claude) must be installed and signed in on that machine; 🩺 **Doctor** checks it."
+        )
+        return view(text, rows(button("Workers", "workers", "🖥️", PRIMARY), back()))
+
+    def confirm(self, what: str, yes: str, no: str) -> dict[str, Any]:
+        return view(f"❓ {what}", rows(button("Yes", yes, "✅", DANGER), button("No", no, "❌")))
+
+    # ---- interactions --------------------------------------------------------------------
+    def handle_interaction(self, d: dict[str, Any], allowed: set[str]) -> None:
+        """Answer one component click (runs in a worker thread; must answer within 3 s)."""
+        iid, itok = str(d.get("id")), str(d.get("token"))
+        cid = str((d.get("data") or {}).get("custom_id") or "")
+        if not cid.startswith(PREFIX):
+            return
+        user = (d.get("member") or {}).get("user") or d.get("user") or {}
+        if str(user.get("id")) not in allowed:
+            self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, {"content": "⛔ You can't use this panel.", "flags": EPHEMERAL})
+            return
+        vals = (d.get("data") or {}).get("values") or []
+        action, _, arg = cid[len(PREFIX):].partition(":")
+        if action == "task" and vals:
+            action, arg = "t", str(vals[0])
+        ch = str(d.get("channel_id") or "")
+        mid = str((d.get("message") or {}).get("id") or "")
+        try:
+            self._dispatch(action, arg, iid, itok, ch, mid)
+        except Exception as e:  # never leave the click spinning
+            try:
+                self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, {"content": f"⚠️ {str(e)[:300]}", "flags": EPHEMERAL})
+            except Exception:
+                pass
+
+    def _update(self, iid: str, itok: str, v: dict[str, Any]) -> None:
+        self.rest.respond_interaction(iid, itok, UPDATE_MESSAGE, v)
+
+    def _dispatch(self, action: str, arg: str, iid: str, itok: str, ch: str, mid: str) -> None:
+        fast = {
+            "home": lambda: self.home(), "workers": lambda: self.workers(), "w": lambda: self.worker(arg),
+            "wand": lambda: self.android(arg), "tasks": lambda: self.tasks(), "t": lambda: self.task(arg),
+            "blocked": lambda: self.blocked(), "hub": lambda: self.hub_view(), "install": lambda: self.install(),
+        }
+        if action in fast:
+            return self._update(iid, itok, fast[action]())
+        if action in ("wdrain", "wresume"):
+            self.hub.set_drained(arg, action == "wdrain")
+            note = "⏸️ Paused: no new tasks go to this worker; running ones continue." if action == "wdrain" else "▶️ Resumed: it takes new tasks again."
+            return self._update(iid, itok, self.worker(arg, note))
+        if action == "tlog":
+            log = self.hub.task_log(arg, tail=25)["log_tail"]
+            body = "\n".join(log)[-1800:] or "(no log lines yet)"
+            return self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, {
+                "content": f"📜 `{arg}` (last {len(log)} lines)\n```\n{body}\n```", "flags": EPHEMERAL, "allowed_mentions": {"parse": []}})
+        if action == "tcancel":
+            return self._update(iid, itok, self.confirm(f"Cancel task `{arg}`?", f"cfm:tcancel:{arg}", f"t:{arg}"))
+        if action == "tunblock":
+            self.hub.unblock(arg, "cleared from the control panel")
+            return self._update(iid, itok, self.task(arg, "✅ Unblocked."))
+        if action == "trerun":
+            t = self.hub.store.task(arg)
+            p = dict((t or {}).get("params") or {})
+            p.pop("branch", None) if (p.get("branch") or "").startswith("deckhand/") else None
+            try:
+                new = self.hub.submit("agent.run", p, self.principal(), origin={"via": "discord", "channel_id": ch})
+            except (PolicyError, PermissionError, NoWorker, ValueError) as e:
+                return self._update(iid, itok, self.task(arg, f"⛔ {e}"))
+            return self._update(iid, itok, self.task(new["task_id"], f"🔁 Re-run of `{arg}` started."))
+        if action == "wupd":
+            return self._update(iid, itok, self.confirm(f"Update and restart worker **{arg}**? Running agents keep going in tmux.",
+                                                         f"cfm:wupd:{arg}", f"w:{arg}"))
+        if action == "hupd":
+            return self._update(iid, itok, self.confirm("Update and restart the **hub**? Workers reconnect on their own.",
+                                                        "cfm:hupd", "hub"))
+        if action == "hclean":
+            n = self.cleanup_artifacts() if self.cleanup_artifacts else 0
+            return self._update(iid, itok, self.hub_view(f"🧹 Removed {n} artifact folder(s) older than {self.hub.cfg.artifact_ttl_days} days."))
+        if action == "cfm":
+            what, _, rest = arg.partition(":")
+            if what == "tcancel":
+                self.hub.cancel(rest)
+                return self._update(iid, itok, self.task(rest, "🛑 Cancelled."))
+            if what == "wupd":
+                return self._slow(iid, itok, ch, mid, rest, "update", f"⬆️ Updating **{rest}**…")
+            if what == "hupd":
+                return self._hub_update(iid, itok, ch, mid)
+        if action == "hcheck":
+            self._update(iid, itok, view("🔍 Checking for a hub update…"))
+            return self._bg(lambda: self._hub_check(ch, mid))
+        slow = {"wrepos": ("repos", "📁 Reading repos on **{}**…"), "wdoc": ("doctor", "🩺 Checking **{}**…"),
+                "wclean": ("cleanup", "🧹 Cleaning up on **{}**…"), "wshot": ("screenshot", "📸 Taking a screenshot on **{}**…")}
+        if action in slow:
+            what, msg = slow[action]
+            return self._slow(iid, itok, ch, mid, arg, what, msg.format(arg))
+        self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, {"content": f"❓ unknown action `{action}`", "flags": EPHEMERAL})
+
+    # ---- slow actions: show ⏳, ask the worker, edit the message ---------------------------
+    def _bg(self, fn: Callable[[], None]) -> None:
+        threading.Thread(target=fn, daemon=True).start()
+
+    def _edit(self, ch: str, mid: str, v: dict[str, Any]) -> None:
+        if ch and mid:
+            self.rest.edit_raw_payload(ch, mid, v)
+
+    def _slow(self, iid: str, itok: str, ch: str, mid: str, wid: str, what: str, msg: str) -> None:
+        key = f"{wid}:{what}"
+        with self._busy_lock:
+            if key in self._busy:
+                return self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, {"content": "⏳ Already running…", "flags": EPHEMERAL})
+            self._busy.add(key)
+        try:
+            if what == "screenshot":
+                t = self.hub.submit("tool.call", {"name": "android_screenshot", "arguments": {}}, self.principal(),
+                                    worker_id=wid, origin={"via": "discord", "channel_id": ch})
+            else:
+                t = self.hub.submit("worker.control", {"action": what}, self.principal(), worker_id=wid, control=True)
+        except (NoWorker, PolicyError, PermissionError, ValueError) as e:
+            with self._busy_lock:
+                self._busy.discard(key)
+            return self._update(iid, itok, self.worker(wid, f"⛔ {e}"))
+        self._update(iid, itok, view(f"{msg}\n⏳ task `{t['task_id']}`", rows(back(f"w:{wid}"))))
+        self._bg(lambda: self._finish(ch, mid, wid, what, t["task_id"], key))
+
+    def _wait(self, tid: str, timeout: float) -> dict[str, Any] | None:
+        end = time.time() + timeout
+        while time.time() < end:
+            t = self.hub.store.task(tid)
+            if t and t["status"] in TERMINAL:
+                return t
+            time.sleep(1)
+        return None
+
+    def _finish(self, ch: str, mid: str, wid: str, what: str, tid: str, key: str) -> None:
+        try:
+            t = self._wait(tid, SLOW_TIMEOUT_S.get(what, 90))
+            if not t:
+                return self._edit(ch, mid, self.worker(wid, f"⏳ `{tid}` is still running; press 🔄 later."))
+            res = t.get("result") or {}
+            if t["status"] != "succeeded" and not res.get("updated"):
+                err = res.get("error") or (res.get("content") or [{}])[0].get("text") or t["status"]
+                return self._edit(ch, mid, self.worker(wid, f"❌ {what} failed: {str(err)[:400]}"))
+            self._edit(ch, mid, self.render_result(wid, what, res))
+        except Exception as e:
+            self._edit(ch, mid, self.worker(wid, f"⚠️ {str(e)[:300]}"))
+        finally:
+            with self._busy_lock:
+                self._busy.discard(key)
+
+    def render_result(self, wid: str, what: str, res: dict[str, Any]) -> dict[str, Any]:
+        if what == "doctor":
+            icon = {True: "✅", False: "❌", None: "➖"}
+            lines = [f"🩺 **Doctor · {wid}** {'✅ all good' if res.get('ok') else '⚠️ needs attention'}"]
+            lines += [f"{icon[c['ok']]} **{c['name']}** {c['detail']}" for c in res.get("checks") or []]
+            return view("\n".join(lines), rows(button("Again", f"wdoc:{wid}", "🔄"), back(f"w:{wid}")))
+        if what == "repos":
+            lines = [f"📁 **Repos · {wid}**"]
+            for r in res.get("repos") or []:
+                if r.get("error") or r.get("git") is False:
+                    lines.append(f"❔ **{r['name']}** {r.get('error') or 'not a git repo'}")
+                    continue
+                sync = " ".join(x for x in (f"⬆️{r['ahead']}" if r.get("ahead") not in ("", "0") else "",
+                                            f"⬇️{r['behind']}" if r.get("behind") not in ("", "0") else "") if x)
+                changed = f" · {r['dirty']} changed" if r["dirty"] else ""
+                lines.append(f"{'✏️' if r['dirty'] else '🧼'} **{r['name']}** 🌿 `{r['branch']}`{changed}"
+                             f"{(' · ' + sync) if sync else ''}\n   └ {r['last']}"
+                             + (f"\n   └ 🤖 {', '.join(r['deckhand_branches'])}" if r.get("deckhand_branches") else ""))
+            if len(lines) == 1:
+                lines.append("No allowed repo found on this worker.")
+            return view("\n".join(lines), rows(button("Again", f"wrepos:{wid}", "🔄"), back(f"w:{wid}")))
+        if what == "cleanup":
+            return self.worker(wid, f"🧹 Closed {res.get('tmux_closed', 0)} finished tmux session(s), "
+                                    f"deleted {res.get('files_deleted', 0)} old file(s), freed {res.get('freed_mib', 0)} MiB.")
+        if what == "update":
+            if not res.get("updated"):
+                return self.worker(wid, f"✅ Already up to date ({res.get('version', '?')}).")
+            commits = "\n".join(res.get("commits", [])[:10])
+            tail = "🔄 Restarting; it reconnects in a few seconds." if res.get("restart") else \
+                "⚠️ Not running as a service: restart `deckhand connect` yourself."
+            return self.worker(wid, f"⬆️ Updated {res['old']} → {res['new']}\n```\n{commits}\n```{tail}")
+        if what == "screenshot":
+            return self.android(wid)
+        return self.worker(wid)
+
+    # ---- hub update ------------------------------------------------------------------------
+    def _hub_check(self, ch: str, mid: str) -> None:
+        from hub import selfupdate
+
+        try:
+            c = selfupdate.check()
+            if not c["pending"]:
+                note = f"✅ Up to date (`{c['version']}`)."
+            else:
+                note = f"⬆️ {len(c['pending'])} new commit(s):\n```\n" + "\n".join(c["pending"][:10]) + "\n```Press ⬆️ **Update hub**."
+        except Exception as e:
+            note = f"⚠️ {str(e)[:300]}"
+        self._edit(ch, mid, self.hub_view(note))
+
+    def _hub_update(self, iid: str, itok: str, ch: str, mid: str) -> None:
+        from hub import selfupdate
+
+        self._update(iid, itok, view("⬆️ Updating the hub…"))
+
+        def go():
+            try:
+                r = selfupdate.apply()
+            except Exception as e:
+                r = {"error": str(e)}
+            if r.get("error"):
+                return self._edit(ch, mid, self.hub_view(f"⛔ Update failed: {r['error'][:400]}"))
+            if not r.get("updated"):
+                return self._edit(ch, mid, self.hub_view(f"✅ Already up to date (`{r.get('version')}`)."))
+            commits = "\n".join(r["commits"][:10])
+            if not selfupdate.supervised():
+                return self._edit(ch, mid, self.hub_view(f"⬆️ Updated {r['old']} → {r['new']}\n```\n{commits}\n```"
+                                                         "⚠️ Not running as a service: restart the hub yourself."))
+            self.hub.store.meta_set("restart_notice", json.dumps({"channel_id": ch, "message_id": mid, "version": r["version"]}))
+            self._edit(ch, mid, view(f"⬆️ Updated {r['old']} → {r['new']}\n```\n{commits}\n```🔄 Restarting…"))
+            time.sleep(1)
+            self.restart()
+
+        self._bg(go)
+
+
+# ---- alerts --------------------------------------------------------------------------------------
+class AlertWatch:
+    """Posts by itself: worker offline > 10 min and back, low disk, new hub version."""
+
+    def __init__(self, hub: HubState, post: Callable[[str, list[dict[str, Any]] | None], Any],
+                 offline_after_s: int = 600, update_every_s: int = 6 * 3600):
+        self.hub = hub
+        self.post = post
+        self.offline_after_s = offline_after_s
+        self.update_every_s = update_every_s
+
+    def _once(self, key: str, value: str) -> bool:
+        """True the first time `key` takes `value` (remembered across restarts)."""
+        st = self.hub.store
+        if st.meta_get(f"alert:{key}", "") == value:
+            return False
+        st.meta_set(f"alert:{key}", value)
+        return True
+
+    def tick(self, now: float | None = None) -> list[str]:
+        now = now or time.time()
+        sent = []
+        st = self.hub.store
+        for w in self.hub.workers_view():
+            wid = w["worker_id"]
+            off_key = f"offline:{wid}"
+            if not w["online"] and w["last_seen"] and now - float(w["last_seen"]) > self.offline_after_s:
+                if self._once(off_key, str(int(float(w["last_seen"])))):
+                    sent.append(f"⚫ **{wid}** has been offline since {ago(w['last_seen'])}. Tasks for it wait or go to another worker.")
+            elif w["online"] and st.meta_get(f"alert:{off_key}", ""):
+                st.meta_set(f"alert:{off_key}", "")
+                sent.append(f"🟢 **{wid}** is back online.")
+            free = (w["resources"] or {}).get("disk_free_gib")
+            if w["online"] and free is not None and float(free) < 5 and self._once(f"wdisk:{wid}", time.strftime("%Y-%m-%d")):
+                sent.append(f"💾 **{wid}** is low on disk: {free} GiB free. Try 🧹 **Cleanup** in the panel.")
+        du = shutil.disk_usage(self.hub.cfg.data_dir)
+        if (du.free < 2 * 2**30 or du.free / max(du.total, 1) < 0.1) and self._once("hubdisk", time.strftime("%Y-%m-%d")):
+            sent.append(f"💾 The hub is low on disk: {du.free / 2**30:.1f} GiB free. Try 🧹 **Clean artifacts**.")
+        last = float(st.meta_get("alert:update_checked", "0") or 0)
+        if now - last > self.update_every_s:
+            st.meta_set("alert:update_checked", str(now))
+            try:
+                from hub import selfupdate
+
+                c = selfupdate.check()
+                if c["pending"] and self._once("update", c["upstream"]):
+                    sent.append(f"⬆️ Hub update available: {len(c['pending'])} new commit(s). Open 🏠 **Hub** → ⬆️ **Update hub**.")
+            except Exception:
+                pass
+        for text in sent:
+            self.post(text, rows(button("Control panel", "home", "🎛️", PRIMARY)))
+        return sent

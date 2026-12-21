@@ -45,13 +45,13 @@ def check() -> dict[str, Any]:
             "dirty": bool(_git("status", "--porcelain", "--untracked-files=no"))}
 
 
-def apply() -> dict[str, Any]:
+def apply(import_check: str = IMPORT_CHECK) -> dict[str, Any]:
     """Fast-forward and verify. Returns {updated, old, new, commits, deps, error?}."""
     c = check()
     if not c["pending"]:
         return {"updated": False, "version": c["version"], "commits": []}
     if c["dirty"]:
-        return {"updated": False, "error": "the hub checkout has local changes; refusing to update"}
+        return {"updated": False, "error": "the deckhand checkout has local changes; refusing to update"}
     old = c["head"]
     try:
         _git("merge", "--ff-only", "--quiet", "@{u}")
@@ -66,7 +66,7 @@ def apply() -> dict[str, Any]:
                                capture_output=True, text=True, timeout=600)
             if r.returncode != 0:
                 raise RuntimeError(f"pip install failed: {r.stderr.strip()[-300:]}")
-        r = subprocess.run([py, "-c", IMPORT_CHECK], cwd=ROOT, capture_output=True, text=True, timeout=120)
+        r = subprocess.run([py, "-c", import_check], cwd=ROOT, capture_output=True, text=True, timeout=120)
         if r.returncode != 0:
             raise RuntimeError(f"new code does not import: {r.stderr.strip()[-400:]}")
     except Exception as e:
