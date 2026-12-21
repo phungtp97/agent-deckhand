@@ -423,6 +423,12 @@ class Worker:
                 await ws.send(json.dumps({**m, "replayed": True}))
                 sent = m["seq"]
         self.ws = ws  # no await between the empty check and this line
+        # Agent runs an earlier process started (update, restart, crash) keep going in tmux:
+        # watch them again so their logs and results still reach the hub.
+        for a in wl.get("adopt") or []:
+            tid = a.get("task_id")
+            if tid and tid not in self.tasks and tid not in self.finished and a.get("kind") == "agent.run":
+                self.tasks[tid] = asyncio.create_task(self._run_task(tid, "agent.run", a.get("params") or {}, adopt=True))
         await self.emit(
             "status.sync",
             state="running" if self.tasks else "idle",
@@ -544,8 +550,9 @@ class Worker:
         out["latency_ms"] = round((time.monotonic() - t0) * 1000, 1)
         await self._send(out)
 
-    async def _run_task(self, tid: str, kind: str, params: dict):
-        await self.emit("task.started", task_id=tid, kind=kind)
+    async def _run_task(self, tid: str, kind: str, params: dict, adopt: bool = False):
+        if not adopt:
+            await self.emit("task.started", task_id=tid, kind=kind)
         status, result = "succeeded", None
         try:
             if kind == "sleep":
@@ -665,7 +672,7 @@ class Worker:
                 for pth in arts:
                     await self._upload(tid, pth)
             elif kind == "agent.run":
-                result = await self.toolbox.run_agent(tid, params, self.emit, asyncio.sleep)
+                result = await self.toolbox.run_agent(tid, params, self.emit, asyncio.sleep, adopt=adopt)
                 files = result.pop("out_files", None) or []
                 for pth in files:
                     await self._upload(tid, pth)
@@ -687,6 +694,8 @@ class Worker:
             else:
                 raise ValueError(f"unknown task kind {kind}")
         except asyncio.CancelledError:
+            if getattr(self.toolbox, "detaching", False):
+                raise  # shutting down: report nothing, the next process picks the run back up
             status = "cancelled"
             result = {"note": "in-flight MCP call (if any) cannot be interrupted; its result is discarded"}
         except Exception as e:
@@ -696,6 +705,10 @@ class Worker:
         self.finished[tid] = status
         await self.emit("task.result", task_id=tid, status=status, result=result)
         if kind == "worker.control" and isinstance(result, dict) and result.get("restart"):
+            if self.tasks:
+                await self.log("info", f"updated; restart waits for {len(self.tasks)} running task(s) to finish")
+                while self.tasks:
+                    await asyncio.sleep(5)
             await self.log("info", "restarting to load the updated code")
             self.watch.clean_exit()
             await asyncio.sleep(3)  # let the result reach the hub; the service manager starts us again
@@ -742,6 +755,9 @@ class Worker:
         return {"stopped": bool(pr)}
 
     def shutdown(self):
+        # Stopping the worker is not cancelling its tasks: agents keep running in tmux and the
+        # next worker process re-attaches to them (see "adopt" in the hub's welcome).
+        self.toolbox.detaching = True
         self.watch.clean_exit()
         for sid in list(self.streamers):
             self._stream_stop(sid)
@@ -777,6 +793,7 @@ def main():
             loop.add_signal_handler(s, w.stop.set)
         runner = asyncio.create_task(w.run())
         await w.stop.wait()
+        w.toolbox.detaching = True
         runner.cancel()
         w.shutdown()
 

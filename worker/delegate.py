@@ -50,7 +50,8 @@ def agent_mode(requested: str | None = None) -> str:
     return "edits" if cap == "edits" else want
 
 
-def build_agent_command(agent: str, bin_path: str, prompt: str, model: str | None = None, mode: str = "edits") -> list[str]:
+def build_agent_command(agent: str, bin_path: str, prompt: str, model: str | None = None, mode: str = "edits",
+                        stream: bool = False) -> list[str]:
     """Build a non-interactive command for the selected coding agent CLI."""
     ag = (agent or "").strip().lower()
     auto = mode == "auto"
@@ -58,6 +59,8 @@ def build_agent_command(agent: str, bin_path: str, prompt: str, model: str | Non
         # agy's --print takes the prompt as its value; attach it with "=" so it
         # can't swallow the next flag or be read as one.
         cmd = [bin_path, "--mode", "auto" if auto else "accept-edits"]
+        if stream:
+            cmd.extend(["--output-format", "stream-json"])
         if model:
             cmd.extend(["--model", model])
         cmd.append(f"--print={prompt}")
@@ -72,6 +75,8 @@ def build_agent_command(agent: str, bin_path: str, prompt: str, model: str | Non
         return cmd
     if ag == "claude":
         cmd = [bin_path, "-p", "--permission-mode", "auto" if auto else "acceptEdits"]
+        if stream:
+            cmd.extend(["--output-format", "stream-json", "--verbose"])
         if model:
             cmd.extend(["--model", model])
         cmd.append(prompt)

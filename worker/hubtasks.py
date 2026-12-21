@@ -77,6 +77,7 @@ class HubToolbox:
         self.allowlist = allowlist
         self.extra_secrets = extra_secrets
         self._manager: LocalTaskManager | None = None
+        self.detaching = False  # the worker process is stopping; agents in tmux keep running
         self.logs_dir = os.path.join(state_dir, "logs")
         os.makedirs(self.logs_dir, exist_ok=True)
 
@@ -173,47 +174,68 @@ class HubToolbox:
             out_dir = _fresh_out_dir(repo_dir)
             prompt = f"{prompt}\n\n{REPORT_HINT}"
         mode = agent_mode(params.get("mode"))
-        cmd = build_agent_command(agent, agents[agent], prompt, model=params.get("model"), mode=mode)
+        cmd = build_agent_command(agent, agents[agent], prompt, model=params.get("model"), mode=mode, stream=agent in STREAMS)
         timeout = max(60, min(4 * 3600, int(params.get("timeout_s", 1800))))
-        return {"agent": agent, "repo_dir": repo_dir, "branch": branch, "cmd": cmd, "timeout_s": timeout, "out_dir": out_dir, "mode": mode,
+        return {"agent": agent, "repo_dir": repo_dir, "branch": branch, "cmd": cmd, "timeout_s": timeout, "out_dir": out_dir, "mode": mode, "stream": agent in STREAMS,
                 "log": os.path.join(self.logs_dir, f"{tid}.log"), "rc": os.path.join(self.logs_dir, f"{tid}.rc")}
 
-    async def run_agent(self, tid: str, params: dict[str, Any], emit: Callable[..., Awaitable[None]], sleep) -> dict[str, Any]:
-        """Run the agent, streaming new log lines through `emit("log", ...)`. Cancellation kills it."""
-        spec = await _to_thread(self.prepare_agent, tid, params)
-        env = clean_env()
-        for p in (spec["log"], spec["rc"]):
-            if os.path.exists(p):
-                os.unlink(p)
-        session = f"dh-{tid}"
-        tmux = shutil.which("tmux") if os.environ.get("DECKHAND_NO_TMUX") != "1" else None
-        proc = None
-        if tmux:
-            script = os.path.join(self.logs_dir, f"{tid}.sh")
-            with open(script, "w", encoding="utf-8") as f:
-                f.write("#!/bin/bash\nset -o pipefail\n")
-                f.write(f"cd {shlex.quote(spec['repo_dir'])} || exit 97\n")
-                f.write(f"{shlex.join(spec['cmd'])} < /dev/null 2>&1 | tee -a {shlex.quote(spec['log'])}\n")
-                f.write(f"echo $? > {shlex.quote(spec['rc'])}.tmp && mv {shlex.quote(spec['rc'])}.tmp {shlex.quote(spec['rc'])}\n")
-                f.write('echo; echo "[deckhand] agent exited with code $(cat ' + shlex.quote(spec["rc"]) + ')."'
-                        ' This shell stays open so you can continue; close it when done."\n')
-                f.write('exec "${SHELL:-/bin/bash}" -l\n')
-            os.chmod(script, 0o700)
-            subprocess.run([tmux, "-L", TMUX_SOCKET, "kill-session", "-t", f"={session}"], env=env, capture_output=True)
-            r = subprocess.run([tmux, "-L", TMUX_SOCKET, "new-session", "-d", "-s", session, "-x", "220", "-y", "50", script],
-                               env=env, capture_output=True, text=True)
-            if r.returncode != 0:
-                raise RuntimeError(f"tmux failed: {r.stderr.strip()}")
-        else:
-            lf = open(spec["log"], "ab")
-            proc = subprocess.Popen(spec["cmd"], cwd=spec["repo_dir"], env=env, stdin=subprocess.DEVNULL, stdout=lf,
-                                    stderr=subprocess.STDOUT, start_new_session=True)
-            lf.close()
+    async def run_agent(self, tid: str, params: dict[str, Any], emit: Callable[..., Awaitable[None]], sleep,
+                        adopt: bool = False) -> dict[str, Any]:
+        """Run the agent, streaming new log lines through `emit("log", ...)`. Cancellation kills it.
 
-        await emit("task.progress", task_id=tid, percent=None,
-                    message=f"{spec['agent']} started on {os.path.basename(spec['repo_dir'])} ({spec['branch'] or 'no git'})"
-                    + (f" · tmux -L {TMUX_SOCKET} attach -t {session}" if tmux else ""))
-        t0, pos, last_prog, tail = time.monotonic(), 0, 0.0, []
+        With adopt=True the agent was started by an earlier worker process (restart, update,
+        crash): pick its tmux session and log back up instead of starting it again."""
+        env = clean_env()
+        tmux = shutil.which("tmux") if os.environ.get("DECKHAND_NO_TMUX") != "1" else None
+        session = f"dh-{tid}"
+        proc = None
+        if adopt:
+            spec = await _to_thread(self._load_spec, tid)
+            if spec is None:
+                return {"ok": False, "error": "the worker restarted and this run left no trace here; re-run it"}
+            alive = bool(tmux) and _tmux_alive(tmux, session, env)
+            if not alive and not os.path.exists(spec["rc"]):
+                return {"ok": False, "error": "the worker restarted and the agent is gone (no tmux session, no exit code); re-run it"}
+            pos = os.path.getsize(spec["log"]) if os.path.exists(spec["log"]) else 0
+            tail = _last_lines(spec["log"], 120, self.extra_secrets)
+            await emit("task.progress", task_id=tid, percent=None,
+                       message=f"re-attached to {spec['agent']} after a worker restart · tmux -L {TMUX_SOCKET} attach -t {session}")
+        else:
+            spec = await _to_thread(self.prepare_agent, tid, params)
+            for p in (spec["log"], spec["rc"]):
+                if os.path.exists(p):
+                    os.unlink(p)
+            line = _shell_line(spec)
+            if tmux:
+                script = os.path.join(self.logs_dir, f"{tid}.sh")
+                with open(script, "w", encoding="utf-8") as f:
+                    f.write("#!/bin/bash\n")
+                    f.write(f"cd {shlex.quote(spec['repo_dir'])} || exit 97\n")
+                    f.write(f"( {line} ) 2>&1 | tee -a {shlex.quote(spec['log'])}\n")
+                    f.write(f"echo ${{PIPESTATUS[0]}} > {shlex.quote(spec['rc'])}.tmp && mv {shlex.quote(spec['rc'])}.tmp {shlex.quote(spec['rc'])}\n")
+                    f.write('echo; echo "[deckhand] agent exited with code $(cat ' + shlex.quote(spec["rc"]) + ')."'
+                            ' This shell stays open so you can continue; close it when done."\n')
+                    f.write('exec "${SHELL:-/bin/bash}" -l\n')
+                os.chmod(script, 0o700)
+                subprocess.run([tmux, "-L", TMUX_SOCKET, "kill-session", "-t", f"={session}"], env=env, capture_output=True)
+                r = subprocess.run([tmux, "-L", TMUX_SOCKET, "new-session", "-d", "-s", session, "-x", "220", "-y", "50", script],
+                                   env=env, capture_output=True, text=True)
+                if r.returncode != 0:
+                    raise RuntimeError(f"tmux failed: {r.stderr.strip()}")
+            else:
+                lf = open(spec["log"], "ab")
+                proc = subprocess.Popen(["bash", "-c", line], cwd=spec["repo_dir"], env=env, stdin=subprocess.DEVNULL, stdout=lf,
+                                        stderr=subprocess.STDOUT, start_new_session=True)
+                lf.close()
+            spec["started_at"] = time.time()
+            await _to_thread(self._save_spec, tid, spec)
+            pos, tail = 0, []
+            await emit("task.progress", task_id=tid, percent=None,
+                       message=f"{spec['agent']} started on {os.path.basename(spec['repo_dir'])} ({spec['branch'] or 'no git'})"
+                       + (f" · tmux -L {TMUX_SOCKET} attach -t {session}" if tmux else ""))
+
+        t0 = time.monotonic() - max(0.0, time.time() - spec.get("started_at", time.time()))
+        last_prog = time.monotonic() - t0
         timed_out, rc = False, None
         try:
             while True:
@@ -223,16 +245,17 @@ class HubToolbox:
                     tail.append(safe)
                     await emit("log", task_id=tid, level="info", message=safe)
                 tail = tail[-120:]
-                if tmux:
-                    if os.path.exists(spec["rc"]):
-                        try:
-                            rc = int(open(spec["rc"]).read().strip() or "1")
-                        except ValueError:
-                            rc = 1
-                    elif not _tmux_alive(tmux, session, env):
+                if os.path.exists(spec["rc"]):
+                    try:
+                        with open(spec["rc"]) as f:
+                            rc = int(f.read().strip() or "1")
+                    except ValueError:
                         rc = 1
-                elif proc is not None and proc.poll() is not None:
-                    rc = proc.returncode
+                elif proc is not None:
+                    if proc.poll() is not None:
+                        rc = proc.returncode
+                elif not (tmux and _tmux_alive(tmux, session, env)):
+                    rc = 1
                 if rc is not None:
                     pos, lines = _read_new(spec["log"], pos)
                     for ln in lines[-50:]:
@@ -251,21 +274,21 @@ class HubToolbox:
                                + (f" · last: {tail[-1][:160]}" if tail else ""))
                 await sleep(1.0)
         finally:
-            if timed_out or rc is None:
+            if timed_out or (rc is None and not (self.detaching and tmux)):
                 _stop(tmux, session, env, proc, keep_shell=False)
         diff_stat, git_status = await _to_thread(_git_summary, spec["repo_dir"], self.extra_secrets)
         from worker.watch import auth_problem
 
         auth = "" if (not timed_out and rc == 0) else auth_problem("\n".join(tail))
         denied = permission_denied("\n".join(tail[-40:]))
-        report, out_files = await _to_thread(_collect_out, spec["out_dir"], self.extra_secrets)
+        report, out_files = await _to_thread(_collect_out, spec.get("out_dir", ""), self.extra_secrets)
         return {
             "report": report,
             "out_files": out_files,
             "auth_problem": auth,
             "ok": (not timed_out) and rc == 0 and not denied,
             "permission_denied": denied,
-            "mode": spec["mode"],
+            "mode": spec.get("mode"),
             "agent": spec["agent"],
             "branch": spec["branch"],
             "exit_code": -1 if timed_out else rc,
@@ -276,7 +299,25 @@ class HubToolbox:
             "diff_stat": diff_stat,
             "tmux_session": session if tmux else None,
             "worker_version": _deckhand_version(),
+            **({"adopted": True} if adopt else {}),
         }
+
+    def _spec_path(self, tid: str) -> str:
+        return os.path.join(self.logs_dir, f"{tid}.json")
+
+    def _save_spec(self, tid: str, spec: dict[str, Any]) -> None:
+        keep = {k: spec.get(k) for k in ("agent", "repo_dir", "branch", "timeout_s", "out_dir", "mode", "log", "rc", "started_at")}
+        tmp = self._spec_path(tid) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(keep, f)
+        os.replace(tmp, self._spec_path(tid))
+
+    def _load_spec(self, tid: str) -> dict[str, Any] | None:
+        try:
+            with open(self._spec_path(tid), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
 
     def cancel_agent(self, tid: str) -> None:
         tmux = shutil.which("tmux")
@@ -326,6 +367,33 @@ def upload_artifact(api_base: str, secret: str, wid: str, tid: str, path: str, t
         })
         with urllib.request.urlopen(req, timeout=timeout_s) as r:
             return json.loads(r.read().decode() or "{}")
+
+
+# ---- the command line the runner executes ---------------------------------------------------
+STREAMS = frozenset({"agy", "claude"})  # agents whose stream-json goes through worker/agentfmt.py
+AGENTFMT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agentfmt.py")
+
+
+def _shell_line(spec: dict[str, Any]) -> str:
+    """bash line for the agent; its exit code is the agent's (or the formatter's when the agent
+    reports a failed result). stdin is closed so nothing waits for a keypress."""
+    import sys
+
+    agent = f"{shlex.join(spec['cmd'])} < /dev/null 2>&1"
+    if not spec.get("stream"):
+        return agent
+    fmt = f"{shlex.quote(sys.executable)} -u {shlex.quote(AGENTFMT)}"
+    return f"set -o pipefail; {agent} | {fmt}"
+
+
+def _last_lines(path: str, n: int, extra_secrets: tuple[str, ...] = ()) -> list[str]:
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.path.getsize(path) - 64 * 1024))
+            text = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    return [redact_secrets(x, extra_secrets)[:500] for x in text.splitlines()[-n:]]
 
 
 # ---- runs that "succeed" without doing anything ---------------------------------------------

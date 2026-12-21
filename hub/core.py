@@ -183,9 +183,17 @@ class HubState:
         if not resumed:
             fields.update(session_id=sid, last_seq=0)
         self.store.upsert_worker(wid, **fields)
-        self._resume_tasks(wid, msg.get("running_tasks") or [], msg.get("finished_tasks") or [])
+        running, finished = msg.get("running_tasks") or [], msg.get("finished_tasks") or []
+        self._resume_tasks(wid, running, finished)
         return {"type": "welcome", "resumed": resumed, "worker_acked_seq": acked, "proof": proof(self.secret, "orch", cnonce),
-                "features": ["worker.alert"]}
+                "features": ["worker.alert"], "adopt": self.adoptable(wid, running, finished)}
+
+    def adoptable(self, wid: str, running: list[str], finished: list[str]) -> list[dict[str, Any]]:
+        """Agent runs on this worker that its new process doesn't know about (it restarted)."""
+        known = set(running) | set(finished)
+        return [{"task_id": t["task_id"], "kind": t["kind"], "params": t["params"]} for t in self.store.active_tasks()
+                if t["worker_id"] == wid and t["kind"] == "agent.run" and t["status"] in ("running", "resuming")
+                and t["task_id"] not in known]
 
     def _resume_tasks(self, wid: str, running: list[str], finished: list[str]) -> None:
         """A worker came back: tasks it no longer knows about are resent; resuming ones run again."""

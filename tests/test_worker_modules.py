@@ -254,6 +254,8 @@ class AgentCommandUnit(unittest.TestCase):
         cmd = build_agent_command("agy", "/bin/agy", "--do things", model="m1")
         self.assertEqual(cmd, ["/bin/agy", "--mode", "accept-edits", "--model", "m1", "--print=--do things"])
         self.assertEqual(build_agent_command("agy", "agy", "p", mode="auto"), ["agy", "--mode", "auto", "--print=p"])
+        self.assertEqual(build_agent_command("agy", "agy", "p", mode="auto", stream=True),
+                         ["agy", "--mode", "auto", "--output-format", "stream-json", "--print=p"])
         self.assertEqual(build_agent_command("claude", "claude", "p", mode="auto")[1:4], ["-p", "--permission-mode", "auto"])
         self.assertIn("sandbox_workspace_write.network_access=true", build_agent_command("codex", "codex", "p", mode="auto"))
 
@@ -329,6 +331,56 @@ class AgentOutUnit(unittest.TestCase):
         self.assertTrue(r.get("pushed"), r)
         heads = subprocess.run(["git", "-C", remote, "branch"], capture_output=True, text=True).stdout
         self.assertIn("deckhand/t-1", heads)
+
+
+class AgentFmtUnit(unittest.TestCase):
+    def test_agy_stream_json_lines(self):
+        import io
+        import json as _j
+
+        from worker.agentfmt import Formatter
+
+        evs = [
+            {"event": "init", "init": {"cwd": "/x"}},
+            {"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "tool",
+                                                     "tool_name": "run_command",
+                                                     "tool_info": {"parameters": {"CommandLine": "flutter create app"}}}},
+            {"event": "step_update", "step_update": {"step_index": 3, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Do"}},
+            {"event": "step_update", "step_update": {"step_index": 3, "state": "DONE", "step_type": "agent_response", "text_delta": "ne."}},
+            {"event": "result", "result": {"status": "SUCCESS", "response": "All done.\nBye"}},
+        ]
+        out = io.StringIO()
+        f = Formatter(out)
+        for e in evs:
+            f.line(_j.dumps(e))
+        f.line("plain text line")
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines, ["🔧 run_command: flutter create app", "💬 Done.", "── final answer ──", "All done.", "Bye",
+                                 "plain text line"])
+        self.assertFalse(f.failed)
+        f.line(_j.dumps({"event": "result", "result": {"status": "ERROR", "error": "quota"}}))
+        self.assertTrue(f.failed)
+
+    def test_claude_stream_json(self):
+        import io
+        import json as _j
+
+        from worker.agentfmt import Formatter
+
+        out = io.StringIO()
+        f = Formatter(out)
+        f.line(_j.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]}}))
+        f.line(_j.dumps({"type": "result", "result": "ok", "is_error": False}))
+        self.assertEqual(out.getvalue().splitlines(), ["🔧 Bash: ls", "── final answer ──", "ok"])
+
+    def test_shell_line_keeps_agent_exit_code(self):
+        from worker.hubtasks import _shell_line
+
+        line = _shell_line({"cmd": ["bash", "-c", 'echo \'{"event":"result","result":{"status":"SUCCESS","response":"hi"}}\'; exit 3'],
+                            "stream": True})
+        r = subprocess.run(["bash", "-c", line], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("hi", r.stdout)
 
 
 if __name__ == "__main__":

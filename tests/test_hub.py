@@ -296,6 +296,7 @@ if [ "$1" = "--version" ]; then echo "fake agy 1.0"; exit 0; fi
 echo "fake agy: $*"
 if [ -n "$FAKE_AUTH" ]; then echo "Error: not logged in. Run agy login first."; exit 1; fi
 for i in 1 2 3; do echo "step $i"; sleep 0.3; done
+sleep ${FAKE_SLEEP:-0}
 echo "edit" >> NOTES.md
 mkdir -p .deckhand/out && echo "fake report: built it" > .deckhand/out/REPORT.md
 echo "All tests passed"
@@ -459,6 +460,22 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t["result"]["exit_code"], 3)
         self.assertEqual(t["result"]["tmux_session"], f"dh-{t['task_id']}")
         self.assertIn("exit_code=3", t["blocked_reason"])  # "All tests passed" but exit 3
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+    async def test_worker_restart_mid_agent_run_reattaches(self):
+        p = self.spawn("mac-b", tmux=True, extra_env={"FAKE_SLEEP": "6"})
+        await self.registered("mac-b")
+        t = await asyncio.to_thread(self.hub.state.submit, "agent.run", {"repo": "demo", "prompt": "slow"}, ALL)
+        tid = t["task_id"]
+        await self.until(lambda: any("step 3" in ln for ln in self.hub.state.task_log(tid)["log_tail"]))
+        p.terminate()
+        await asyncio.to_thread(p.wait, 10)
+        await self.until(lambda: self.task(tid)["status"] == "resuming")
+        self.spawn("mac-b", tmux=True, extra_env={"FAKE_SLEEP": "6"})
+        t = await self.until(lambda: self.done(tid), timeout=60)
+        self.assertEqual(t["status"], "succeeded", t["result"])
+        self.assertTrue(t["result"].get("adopted"))
+        self.assertIn("All tests passed", t["result"]["output_tail"])
 
     async def test_hub_restart_mid_task_loses_nothing(self):
         self.spawn("w1")
