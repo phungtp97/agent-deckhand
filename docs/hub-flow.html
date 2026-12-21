@@ -61,6 +61,7 @@ svg{width:100%;height:auto;display:block}
 h2{font-size:17px;margin:28px 0 8px}
 .plan{background:var(--paper);border:1.5px solid var(--soft);border-radius:14px;padding:14px 16px}
 .plan ol{margin:0;padding-left:20px} .plan li{margin:0 0 10px}
+.cmp{border-collapse:collapse;width:100%;min-width:560px;font-size:12.5px}.cmp th,.cmp td{border-bottom:1px solid var(--soft);padding:6px 8px;text-align:left;vertical-align:top}.cmp th{font-weight:700}
 .tag{display:inline-block;font-size:10.5px;border:1.5px solid var(--line);border-radius:6px;padding:0 6px;margin-left:6px}
 .tag.done{background:var(--c-green)} .tag.now{background:var(--c-blue)} .tag.later{background:var(--c-yellow)}
 /* svg */
@@ -90,7 +91,7 @@ h2{font-size:17px;margin:28px 0 8px}
   <div class="row"><span class="crumb">agent-deckhand / docs / hub flow</span><span class="spacer"></span>
     <button class="pill" id="theme" type="button" aria-label="Toggle theme">◐ theme</button></div>
   <h1>Coordinator hub</h1>
-  <p class="sub">How a Discord request reaches Muse, the workers and back: today's PoC, and the proposed Cloudflare hub.</p>
+  <p class="sub">How a Discord request reaches Muse, the workers and back: today's PoC, and the proposed hub on Tencent Cloud over Tailscale.</p>
 
   <div class="row" id="views"></div>
   <div class="row" id="scen" style="margin-top:8px"></div>
@@ -124,24 +125,41 @@ h2{font-size:17px;margin:28px 0 8px}
   <div class="plan"><ol>
     <li><b>Mode 3 verified, macOS install</b><span class="tag done">done 2026-12-20</span><br>
       Gateway↔worker e2e tests (7/7), <code>install.sh</code> works on macOS, worker install guide.</li>
-    <li><b>Phase 1 · deckhand</b><span class="tag now">next · no agent-pool changes</span><br>
-      <code>tool.call</code> task kind so all 21 tools run over Mode 3; worker capacity in <code>register</code>;
-      <code>deckhand hub-mcp</code> (one MCP front, optional <code>worker_id</code>, async <code>task_id</code>); extend e2e tests.</li>
-    <li><b>Phase 2 · agent-pool</b><span class="tag later">after Codex finishes TailAdmin</span><br>
-      Persist gateway state; pick workers by capability; route <code>delegate_agent</code> to
-      <code>agent-pool start --agent gemini</code> so delegated work is a live agy session on the canvas; Workers / Tasks / Coordinator pages.</li>
-    <li><b>Phase 3 · Cloudflare, Python only</b><br>
-      Hub moves from the Hackintosh to always-on Mac A (launchd); Cloudflare Tunnel replaces Funnel (fixed domain);
-      Pages hosts the web UI: Access (Google) on <code>/ui</code>, Discord OAuth for the Activity, bearer for <code>/mcp</code>;
-      workers upload screenshots and MP4 to R2. Keep <code>muse-discord</code> meanwhile (hybrid).</li>
-    <li><b>Phase 4 · thin Worker</b><span class="tag later">optional</span><br>
-      A few hundred lines of TS: Discord <code>/interactions</code> (instant ack, slash commands) and an inbox for Muse.
-      Muse then needs no Discord token, and no message is lost when its VM recycles or the Macs are off.</li>
+    <li><b>Hub · new Python service</b><span class="tag now">next</span><br>
+      Gateway moved from agent-pool (e2e tests are the contract); SQLite state so restarts lose nothing; capability routing;
+      repo policy per token; <code>hub-mcp</code> (21 tools + <code>inbox_next</code> / <code>reply</code>); always-on Discord bot
+      (instant ack, progress, videos); artifacts on disk with Range; web UI and Activity.</li>
+    <li><b>deckhand · worker</b><br>
+      <code>tool.call</code> task kind (all 21 tools over the hub); capacity in <code>register</code>; upload artifacts to the hub.</li>
+    <li><b>agent-pool</b><span class="tag later">after Codex finishes TailAdmin</span><br>
+      Client of the hub over the tailnet; <code>delegate_agent</code> → <code>agent-pool start --agent gemini</code> (live agy session);
+      remove the gateway from <code>bridges/</code>; Workers / Tasks / Artifacts / Coordinator pages.</li>
+    <li><b>Deploy · Tencent Cloud Singapore</b><br>
+      Security group closes all inbound; Tailscale on the VM; Funnel only for <code>/mcp</code> and the Activity;
+      ACL: workers → hub:8700 only; one command <code>hub-install.sh</code> (venv, systemd, secrets in files).</li>
+    <li><b>Muse</b><br>
+      Committed coordinator prompt; hook polls <code>inbox_next</code> with the vault token; approve the new domain once; retire <code>muse-discord</code>.</li>
     <li><b>Acceptance</b><br>
-      2048 scenario through the hub with two workers; one turned off; gateway restarted mid-task;
-      a sensitive repo via the Muse token gets 403; <code>delegate_agent</code> runs live at least once.</li>
+      2048 via @mention with two workers; Mac A off and Mac B still works; hub restarted mid-task loses nothing;
+      sensitive repo via the Muse token gets 403; <code>delegate_agent</code> runs live.</li>
   </ol>
-  <p class="crumb" style="margin:10px 0 0">Open: <code>/ask</code> instead of @mention? · small TS Worker or stay hybrid? · measure Mac A downtime first · gateway on Mac A means Mac B can't take remote work while Mac A is off.</p>
+  <p class="crumb" style="margin:10px 0 0">Profiles: <b>personal</b> = this VM + Muse; <b>xfarm</b> = same hub on a local machine, local or approved AI as coordinator, no Funnel. Open: hub in its own repo <code>agent-hub</code> or inside deckhand?</p>
+  </div>
+  <h2>Two hub modes: trade-offs</h2>
+  <div class="plan" style="overflow-x:auto"><table class="cmp">
+    <tr><th></th><th>Mode A · dedicated hub</th><th>Mode B · on-demand hub</th></tr>
+    <tr><td>First reply to you</td><td><b>&lt; 1 s</b> (hub bot acks)</td><td>~1–4 min, ~14 min after a Muse VM recycle (no ack)</td></tr>
+    <tr><td>How Muse gets messages</td><td>Hook polls <code>inbox_next</code> every 5 s</td><td><code>muse-discord</code> gateway + <code>mention-watch</code> (today)</td></tr>
+    <tr><td>Discord token in Muse's VM</td><td><b>No</b></td><td>Yes</td></tr>
+    <tr><td>Messages while Muse is recycled</td><td>Kept in the hub inbox</td><td>At risk (monitor.py down until watchdog)</td></tr>
+    <tr><td>First job after idle</td><td>Immediate</td><td>+30–90 s boot (estimate)</td></tr>
+    <tr><td>Progress and videos in Discord</td><td>Hub bot, live</td><td>Through Muse, at Muse's pace</td></tr>
+    <tr><td>Web UI and old videos</td><td>Always</td><td>Only while awake</td></tr>
+    <tr><td>Extra secrets</td><td>—</td><td>A power-on token (or wake function) reachable by Muse</td></tr>
+    <tr><td>Cost</td><td>Small VM 24/7</td><td>Disk (and often IP) still billed when off; saves compute only</td></tr>
+    <tr><td>Code</td><td>Hub + bot</td><td>Hub + auto-stop + wake endpoint; keeps muse-discord</td></tr>
+  </table>
+  <p class="crumb" style="margin:10px 0 0">Both modes can wake <b>worker</b> VMs on demand from the hub (Mode A → scenario “Worker on demand”). Timings marked as estimates are not measured.</p>
   </div>
 </main>
 
@@ -208,61 +226,121 @@ const VIEWS = {
     },
   },
   proposed: {
-    label: "Proposed (target)",
-    zones: [ {x0:5.5,y0:3.4,x1:7.5,y1:12.6,label:"CLOUDFLARE · ALWAYS ON"}, {x0:10.5,y0:2.4,x1:12.5,y1:11.6,label:"MAC A · HUB"}, {x0:15.5,y0:2.9,x1:17.5,y1:12.1,label:"WORKERS · OUTBOUND WSS"} ],
+    label: "Mode A · dedicated hub",
+    zones: [ {x0:5.4,y0:3.4,x1:10.4,y1:12.6,label:"TENCENT CLOUD · SINGAPORE",side:"front"}, {x0:13,y0:2.4,x1:15,y1:13.6,label:"TAILNET · WORKERS"} ],
     nodes: {
       you:{g:[0,12],c:"c-blue",t:"You",s:"Discord · browser"},
-      discord:{g:[2.5,9.5],c:"c-purple",t:"Discord",s:"/ask · slash cmds"},
+      discord:{g:[2.5,9.5],c:"c-purple",t:"Discord",s:"@mention · Activity"},
       muse:{g:[2,4],c:"c-olive",t:"Muse VM",s:"MCP client · vault"},
-      worker:{g:[6.5,4.5],c:"c-pink",t:"Worker",s:"/interactions /mcp inbox"},
-      pages:{g:[6.5,8],c:"c-pink",t:"Pages",s:"web UI · Activity"},
-      r2:{g:[6.5,11.5],c:"c-pink",t:"R2",s:"screens · MP4"},
-      tunnel:{g:[11.5,3.5],c:"c-gray",t:"Tunnel",s:"cloudflared"},
-      hub:{g:[11.5,7],c:"c-green",t:"Hub",s:"agent-pool · gateway"},
-      agyA:{g:[11.5,10.5],c:"c-yellow",t:"agy A",s:"canvas on Mac A"},
-      macb:{g:[16.5,4],c:"c-yellow",t:"Mac B",s:"agy · canvas"},
-      hack:{g:[16.5,7.5],c:"c-blue",t:"Hack",s:"Android phone"},
-      vm:{g:[16.5,11],c:"c-gray",t:"agy VM",s:"on demand"},
+      funnel:{g:[6.5,4.5],c:"c-gray",t:"Funnel",s:"/mcp · Activity only"},
+      bot:{g:[6.2,8],c:"c-purple",t:"Bot",s:"Discord gateway, always on"},
+      hub:{g:[9.2,6.5],c:"c-green",t:"Hub",s:"registry · inbox · SQLite"},
+      disk:{g:[9.6,11.6],c:"c-yellow",t:"Artifacts",s:"disk · TTL · Range"},
+      macA:{g:[14,3.5],c:"c-yellow",t:"Mac A",s:"agy · canvas"},
+      macb:{g:[14,6.5],c:"c-yellow",t:"Mac B",s:"agy · canvas"},
+      hack:{g:[14,9.5],c:"c-blue",t:"Hack",s:"Android phone"},
+      vm:{g:[14,12.5],c:"c-gray",t:"agy VM",s:"on demand"},
     },
-    edges: { p1:["you","discord"], p2:["discord","worker"], p4:["muse","worker"], p5:["worker","tunnel"], p6:["tunnel","hub"],
-             p11:["hub","agyA"], p7:["hub","macb"], p8:["hub","hack"], p9:["macb","r2"], p10:["you","pages"] },
-    chips: ["First reply","Muse wake-up","Tools","Lost messages"],
+    edges: { p1:["you","discord"], p2:["discord","bot"], p3:["bot","hub"], p4:["muse","funnel"], p5:["funnel","hub"],
+             p6:["hub","macA"], p7:["hub","macb"], p8:["hub","hack"], p9:["hub","vm"], p10:["hub","disk"], p11:["you","hub"] },
+    chips: ["First reply","Muse wake-up","Workers","Lost messages"],
     scenarios: {
       normal: { label:"Normal", steps:[
-        {n:"/ask",tag:"FLOW",title:"You type /ask",go:["p1:req","p2:req"],tags:{worker:"stored in inbox"},m:["…","—","ok","no"],
-         b:"<code>/ask turn the demo into 2048</code>. Discord calls the Worker's <code>/interactions</code> endpoint and the request lands in the <b>inbox</b>."},
-        {n:"Ack",tag:"FIX",title:"Instant acknowledgement",go:["p2:resp:r","p1:resp:r"],m:["< 1 s","—","ok","no"],
-         b:"The Worker answers at once: <b>\"Got it, Muse is picking it up.\"</b> You always know it arrived."},
-        {n:"Wake",tag:"WAIT",title:"Muse polls the inbox",go:["p4:req:r"],pulse:["muse"],m:["< 1 s","~1 min","ok","no"],
-         b:"Muse's hook polls <code>/mcp</code> every 5 s and wakes a side-chat. Muse holds only an MCP token from its vault: <b>no Discord token in its VM</b>."},
-        {n:"Delegate",tag:"FLOW",title:"delegate_agent via the tunnel",go:["p4:tool","p5:tool","p6:tool"],m:["< 1 s","done","ok","no"],
-         b:"Muse calls <code>delegate_agent</code>. The Worker forwards it through the Cloudflare Tunnel to the hub on Mac A."},
-        {n:"Route",tag:"FLOW",title:"Pick a worker by capability",go:["p7:tool"],m:["< 1 s","done","ok","no"],
-         b:"The hub picks the worker that fits (agy, SDKs, phone, free RAM) and sends <code>task.submit</code> over WSS."},
-        {n:"Canvas",tag:"FIX",title:"A live agy session",pulse:["macb"],tags:{macb:"session on canvas"},m:["< 1 s","done","ok","no"],
-         b:"agent-pool starts an <b>agy session that appears on Mac B's canvas</b>: you can watch or step in. Tests run on the worker."},
-        {n:"Upload",tag:"FLOW",title:"MP4 to R2, progress to Discord",go:["p9:art","p6:resp:r","p5:resp:r","p2:resp:r"],m:["< 1 s","done","ok","no"],
-         b:"The worker uploads the MP4 <b>straight to R2</b> with a presigned URL. Progress events flow back and the Worker edits a progress message in Discord."},
-        {n:"Reply",tag:"FLOW",title:"Summary with the R2 link",go:["p4:resp","p2:resp:r","p1:resp:r","p10:art"],m:["< 1 s","done","ok","no"],
-         b:"Muse replies via <code>discord_reply</code>. You watch the video in Discord or the Activity."},
+        {n:"Mention",tag:"FLOW",title:"You @mention the bot",go:["p1:req","p2:req","p3:req"],tags:{hub:"stored in inbox"},m:["…","—","4 online","no"],
+         b:"Same habit as today: <code>@bot turn the demo into 2048</code>. The hub's bot runs <b>all the time on the VM</b> and stores the message in the inbox (SQLite)."},
+        {n:"Ack",tag:"FIX",title:"Instant acknowledgement",go:["p2:resp:r","p1:resp:r"],m:["< 1 s","—","4 online","no"],
+         b:"The bot answers at once: <b>\"Got it, Muse is picking it up.\"</b> No more waiting minutes to know it arrived."},
+        {n:"Wake",tag:"WAIT",title:"Muse reads the inbox",go:["p4:req","p5:req"],pulse:["muse"],m:["< 1 s","~1 min","4 online","no"],
+         b:"<b>Polling, not push</b>: Muse has no inbound endpoint, so a hook (<code>inbox-watch</code>, same kind as today's <code>mention-watch</code>) calls <code>inbox_next</code> on <code>/mcp</code> every 5 s. When it returns a message, the hook starts a side-chat: <b>≤ 5 s + ~1 min warm, ~4 min cold</b>. No long-lived <code>monitor.py</code>, so a VM recycle should cost a cold start (~4 min) instead of ~14 min (<i>to verify</i>: hooks survive a recycle). Muse keeps only an MCP token: <b>no Discord token in its VM</b>."},
+        {n:"Delegate",tag:"FLOW",title:"delegate_agent to the hub",go:["p4:tool","p5:tool"],tags:{hub:"task saved"},m:["< 1 s","done","4 online","no"],
+         b:"Muse calls <code>delegate_agent</code>. The hub records the task in SQLite before doing anything else."},
+        {n:"Route",tag:"FLOW",title:"Pick a worker by capability",go:["p7:tool"],m:["< 1 s","done","4 online","no"],
+         b:"Workers are connected to the hub over the <b>tailnet</b> (outbound WSS). The hub picks the one that fits (agy, SDKs, phone, free RAM)."},
+        {n:"Canvas",tag:"FIX",title:"A live agy session",pulse:["macb"],tags:{macb:"session on canvas"},m:["< 1 s","done","4 online","no"],
+         b:"agent-pool on Mac B starts an <b>agy session that shows up on its canvas</b>: you can watch or step in."},
+        {n:"Upload",tag:"FLOW",title:"Video to the hub, progress to Discord",go:["p7:art:r","p10:art","p3:resp:r","p2:resp:r"],m:["< 1 s","done","4 online","no"],
+         b:"The worker uploads the MP4 to the hub's disk. The bot edits a progress message in Discord as events arrive."},
+        {n:"Reply",tag:"FLOW",title:"Summary and video",go:["p5:resp","p3:resp:r","p2:resp:r","p1:resp:r","p11:art:r"],m:["< 1 s","done","4 online","no"],
+         b:"Muse replies through the hub; the bot posts it with the video. You can also open the web UI over the <b>tailnet</b>, or the Activity in Discord."},
       ]},
-      maca: { label:"Mac A off", off:["tunnel","hub","agyA"], steps:[
-        {n:"/ask",tag:"FLOW",title:"Request still stored",go:["p1:req","p2:req"],m:["…","—","down","no"],b:"The Worker runs on Cloudflare, so the inbox keeps the request."},
-        {n:"Ack",tag:"FIX",title:"Instant ack",go:["p2:resp:r","p1:resp:r"],m:["< 1 s","—","down","no"],b:"Same as normal."},
-        {n:"Wake",tag:"WAIT",title:"Muse reads it",go:["p4:req:r"],pulse:["muse"],m:["< 1 s","~1 min","down","no"],b:"Muse wakes and reads the request."},
-        {n:"Offline",tag:"PROBLEM",title:"Control plane offline",go:["p4:tool","p5:fail"],tags:{worker:"tunnel down"},m:["< 1 s","done","down","no"],
-         b:"The Worker sees the tunnel is down and answers <b>\"control plane offline\"</b> at once, not after a timeout."},
-        {n:"Mac B",tag:"PROBLEM",title:"Mac B can't take remote work",go:["p7:fail"],m:["< 1 s","done","down","no"],
-         b:"Mac B is on, but <b>the gateway lives on Mac A</b>. You can still use agy directly on Mac B's canvas."},
-        {n:"Reply",tag:"FLOW",title:"Plan, don't run",go:["p4:resp","p2:resp:r","p1:resp:r","p10:req"],m:["< 1 s","done","down","no"],
-         b:"Muse replies it can plan but not run code. The web UI loads from Pages and shows the hub offline; old videos stay in R2."},
+      maca: { label:"Mac A off", off:["macA"], steps:[
+        {n:"Mention",tag:"FLOW",title:"Nothing changes for you",go:["p1:req","p2:req","p3:req"],m:["…","—","3 online","no"],b:"The hub is in Singapore, not on a Mac."},
+        {n:"Ack",tag:"FIX",title:"Instant ack",go:["p2:resp:r","p1:resp:r"],m:["< 1 s","—","3 online","no"],b:"Same as normal."},
+        {n:"Delegate",tag:"FLOW",title:"Muse delegates",go:["p4:tool","p5:tool"],pulse:["muse"],m:["< 1 s","~1 min","3 online","no"],b:"Same path as normal."},
+        {n:"Mac B",tag:"FIX",title:"Mac B takes the work",go:["p7:tool"],pulse:["macb"],m:["< 1 s","done","3 online","no"],
+         b:"With the hub off the Macs, <b>Mac B keeps working while Mac A is off</b>. This was the weak spot of the Mac A hub."},
       ]},
-      both: { label:"Both Macs off", off:["tunnel","hub","agyA","macb","hack","vm"], steps:[
-        {n:"/ask",tag:"FLOW",title:"Stored, nothing lost",go:["p1:req","p2:req"],m:["…","—","down","no"],b:"Request stored in the inbox."},
-        {n:"Ack",tag:"FIX",title:"Instant ack",go:["p2:resp:r","p1:resp:r"],m:["< 1 s","—","down","no"],b:"Same as normal."},
-        {n:"Talk",tag:"WAIT",title:"Muse can still talk",go:["p4:req:r"],pulse:["muse"],m:["< 1 s","~1 min","down","no"],b:"Muse answers, plans and discusses."},
-        {n:"No run",tag:"PROBLEM",title:"Nothing can run",go:["p5:fail"],m:["< 1 s","done","down","no"],b:"No coding session, build or test until a Mac is back."},
-        {n:"UI",tag:"FLOW",title:"UI and old videos still load",go:["p10:req"],m:["< 1 s","done","down","no"],b:"Pages and R2 stay up."},
+      both: { label:"All Macs off", off:["macA","macb","hack","vm"], steps:[
+        {n:"Mention",tag:"FLOW",title:"Stored, nothing lost",go:["p1:req","p2:req","p3:req"],m:["…","—","0 online","no"],b:"The message is in the inbox."},
+        {n:"Ack",tag:"FIX",title:"Instant ack",go:["p2:resp:r","p1:resp:r"],m:["< 1 s","—","0 online","no"],b:"Same as normal."},
+        {n:"Wake",tag:"WAIT",title:"Muse can still talk",go:["p4:req","p5:req"],pulse:["muse"],m:["< 1 s","~1 min","0 online","no"],b:"Muse answers, plans and discusses."},
+        {n:"No worker",tag:"PROBLEM",title:"No worker online",go:["p6:fail","p7:fail","p8:fail"],tags:{hub:"0 workers online"},m:["< 1 s","done","0 online","no"],
+         b:"The hub answers <b>\"no worker online: Mac A, Mac B, Hackintosh are off\"</b> right away. Nothing can run until a Mac is back."},
+        {n:"UI",tag:"FLOW",title:"UI and old videos still load",go:["p11:req","p10:art"],m:["< 1 s","done","0 online","no"],b:"The web UI and past artifacts live on the VM."},
+      ]},
+      wakevm: { label:"Worker on demand", off:["vm"], steps:[
+        {n:"Delegate",tag:"FLOW",title:"Muse needs the agy VM",go:["p4:tool","p5:tool"],m:["< 1 s","done","3 online","no"],
+         b:"Muse asks for a job that only the agy VM can do. Muse doesn't know or care that it's off."},
+        {n:"Wake",tag:"FIX",title:"The hub wakes the VM",go:["p9:req"],tags:{hub:"provider API: power on"},m:["< 1 s","done","3 online","no"],
+         b:"The <b>hub</b> (always on) calls the provider's API to power the VM on. The wake token lives on the hub, not in Muse. Bearer-token APIs (Hetzner, DigitalOcean, Vultr, Linode) work directly; signed APIs (AWS, GCP, Tencent) also work from the hub because it can sign."},
+        {n:"Boot",tag:"WAIT",title:"VM boots and connects",go:["p9:resp:r"],on:["vm"],pulse:["vm"],m:["< 1 s","done","4 online","no"],
+         b:"systemd starts <code>deckhand connect</code>; the VM registers with the hub. Estimated <b>30–90 s</b> (not measured). The task waits in the hub queue meanwhile."},
+        {n:"Run",tag:"FLOW",title:"Task runs, then auto-stop",go:["p9:tool","p9:resp:r"],on:["vm"],pulse:["vm"],tags:{vm:"idle 30 min → power off"},m:["< 1 s","done","4 online","no"],
+         b:"After N idle minutes the hub powers the VM off again."},
+      ]},
+      restart: { label:"Hub restart mid-task", steps:[
+        {n:"Running",tag:"FLOW",title:"A task runs on Mac B",go:["p7:resp:r"],pulse:["macb"],m:["< 1 s","done","4 online","no"],b:"Progress events stream to the hub."},
+        {n:"Restart",tag:"PROBLEM",title:"Hub restarts (update, crash)",off:["hub"],go:["p7:fail"],m:["< 1 s","done","reconnecting","no"],
+         b:"The worker keeps running and <b>buffers events</b> (up to 5,000)."},
+        {n:"Resume",tag:"FIX",title:"State reloads from SQLite",go:["p7:resp:r"],tags:{hub:"session resumed"},m:["< 1 s","done","4 online","no"],
+         b:"The hub reloads sessions and tasks from SQLite; the worker reconnects and <b>replays the missed events in order</b>. Today's gateway loses the task here."},
+        {n:"Done",tag:"FLOW",title:"Result delivered",go:["p3:resp:r","p2:resp:r","p1:resp:r"],m:["< 1 s","done","4 online","no"],b:"The result reaches Discord as if nothing happened."},
+      ]},
+    },
+  },
+  ondemand: {
+    label: "Mode B · on-demand hub",
+    zones: [ {x0:5.4,y0:3.4,x1:10.4,y1:12.6,label:"ON-DEMAND VM",side:"front"}, {x0:13,y0:2.4,x1:15,y1:13.6,label:"TAILNET · WORKERS"} ],
+    nodes: {
+      you:{g:[0,12],c:"c-blue",t:"You",s:"Discord · browser"},
+      discord:{g:[2.5,9.5],c:"c-purple",t:"Discord",s:"@mention"},
+      muse:{g:[2,4],c:"c-olive",t:"Muse VM",s:"muse-discord · hooks"},
+      wake:{g:[6.2,4.5],c:"c-pink",t:"Wake API",s:"provider or function"},
+      hub:{g:[9.2,7.5],c:"c-green",t:"Hub",s:"registry · SQLite"},
+      disk:{g:[9.6,11.6],c:"c-yellow",t:"Artifacts",s:"disk on the VM"},
+      macA:{g:[14,3.5],c:"c-yellow",t:"Mac A",s:"agy · canvas"},
+      macb:{g:[14,6.5],c:"c-yellow",t:"Mac B",s:"agy · canvas"},
+      hack:{g:[14,9.5],c:"c-blue",t:"Hack",s:"Android phone"},
+      vm:{g:[14,12.5],c:"c-gray",t:"agy VM",s:"on demand"},
+    },
+    edges: { o1:["you","discord"], o2:["discord","muse"], o3:["muse","wake"], o4:["wake","hub"], o5:["muse","hub"],
+             o6:["hub","macA"], o7:["hub","macb"], o8:["hub","hack"], o9:["hub","vm"], o10:["hub","disk"] },
+    chips: ["First reply","Hub boot","Workers","Lost messages"],
+    scenarios: {
+      asleep: { label:"Hub asleep", off:["hub","disk"], steps:[
+        {n:"Mention",tag:"FLOW",title:"Discord goes straight to Muse",go:["o1:req","o2:req"],m:["…","off","—","at risk"],
+         b:"The hub is off, so there is no hub bot. Ingress stays on <b>muse-discord</b> inside Muse's VM, which keeps the <b>Discord token on Muse's disk</b>."},
+        {n:"Muse",tag:"WAIT",title:"Muse wakes: no instant ack",pulse:["muse"],m:["~1–4 min","off","—","at risk"],
+         b:"Same as today: <code>monitor.py</code> + <code>mention-watch</code> (5 s), side-chat ~1 min warm, ~4 min cold, <b>~14 min after a VM recycle</b>. Nobody acknowledges you meanwhile."},
+        {n:"Fail",tag:"PROBLEM",title:"Hub unreachable",go:["o5:fail"],m:["~1–4 min","off","—","at risk"],
+         b:"Muse's first <code>/mcp</code> call times out: the hub is asleep."},
+        {n:"Wake",tag:"FIX",title:"Muse calls the wake API",go:["o3:req","o4:req"],m:["~1–4 min","booting","—","at risk"],
+         b:"Bearer-token providers (Hetzner, DigitalOcean, Vultr, Linode): Muse calls the provider directly with the token from its vault. Signed APIs (AWS, GCP, Tencent): a small serverless function signs for it. Use a <b>separate project</b>: those tokens can usually also delete servers."},
+        {n:"Boot",tag:"WAIT",title:"Hub boots, workers reconnect",on:["hub","disk"],pulse:["hub"],go:["o7:resp:r","o8:resp:r"],m:["~1–4 min","~30–90 s","3 online","at risk"],
+         b:"VM boot + Tailscale + hub start, estimated <b>30–90 s</b> (not measured). Workers reconnect on their own (connector backoff)."},
+        {n:"Delegate",tag:"FLOW",title:"Work proceeds as in Mode A",on:["hub","disk"],go:["o5:tool","o7:tool"],pulse:["macb"],m:["~2–6 min","up","3 online","at risk"],
+         b:"From here it is the same as the dedicated hub: routing, live agy session, artifacts on the hub's disk."},
+        {n:"Reply",tag:"FLOW",title:"Muse replies via muse-discord",on:["hub","disk"],go:["o7:art:r","o5:resp:r","o2:resp:r","o1:resp:r"],m:["~2–6 min","up","3 online","at risk"],
+         b:"Progress and videos go through Muse (no hub bot), so they arrive at Muse's pace."},
+        {n:"Sleep",tag:"FLOW",title:"Idle → power off",tags:{hub:"idle 30 min → off"},m:["~2–6 min","off","—","at risk"],
+         b:"With no task and no request for N minutes, the hub saves state and powers itself off. Old videos and the web UI are gone while it sleeps."},
+      ]},
+      awake: { label:"Hub already awake", steps:[
+        {n:"Mention",tag:"FLOW",title:"Still via muse-discord",go:["o1:req","o2:req"],m:["…","up","4 online","at risk"],
+         b:"Ingress can't depend on the hub (it may be asleep), so it stays on muse-discord even when the hub is up."},
+        {n:"Muse",tag:"WAIT",title:"Muse wakes",pulse:["muse"],m:["~1–4 min","up","4 online","at risk"],b:"Same wake-up cost as today."},
+        {n:"Delegate",tag:"FLOW",title:"No boot wait",go:["o5:tool","o7:tool"],pulse:["macb"],m:["~1–4 min","up","4 online","at risk"],
+         b:"The hub answers at once. Only the first request after idle pays the boot cost."},
       ]},
     },
   },
@@ -284,10 +362,11 @@ function drawGrid() {
     const c = iso(-4, i), d = iso(21, i); el("line", {x1:c.x,y1:c.y,x2:d.x,y2:d.y,class:"gl"}, g);
   }
 }
+function zoneLabelAt(z) { return z.side === "front" ? iso(z.x1 + 0.45, z.y1 - 0.4) : iso(z.x0 - 0.8, z.y1 - 0.6); }
 function drawZone(z) {
   const pts = [iso(z.x0,z.y0), iso(z.x1,z.y0), iso(z.x1,z.y1), iso(z.x0,z.y1)];
   el("polygon", {points:P(pts), class:"zone"});
-  const a = iso(z.x0 - 0.8, z.y1 - 0.6);                               // label along the long back-left edge, reading up-right
+  const a = zoneLabelAt(z);                                     // along a long edge, reading up-right
   const t = el("text", {x:a.x, y:a.y - 8, class:"zlabel", transform:`rotate(-26.57 ${a.x} ${a.y})`});
   t.textContent = z.label;
 }
@@ -325,7 +404,7 @@ function fitView(V) {                     // frame the nodes and zones, whatever
     pts.push(top, bot, {x: mid.x - half - 20, y: mid.y}, {x: mid.x + half + 20, y: mid.y});
   }
   for (const z of V.zones) {
-    const lab = iso(z.x0 - 0.8, z.y1 - 0.6); const len = z.label.length * 8.2;      // rotated label runs up-right along the gy edge
+    const lab = zoneLabelAt(z); const len = z.label.length * 8.2;      // rotated label runs up-right along the gy edge
     pts.push(iso(z.x0, z.y0, 20), iso(z.x1, z.y1), iso(z.x1, z.y0), iso(z.x0, z.y1), {x: lab.x + len * 0.894, y: lab.y - len * 0.447 - 14});
   }
   const xs = pts.map(p => p.x), ys = pts.map(p => p.y), pad = 30;
@@ -342,7 +421,7 @@ function render() {
   const V = VIEWS[view], S = V.scenarios[scen], st0 = S.steps[step];
   const go = (st0.go || []).map(s => { const [id, type, r] = s.split(":"); return {id, type, rev: r === "r"}; });
   const st = {
-    off: new Set([...(V.alwaysOff || []), ...(S.off || []), ...(st0.off || [])]),
+    off: new Set([...(V.alwaysOff || []), ...(S.off || []), ...(st0.off || [])].filter(x => !(st0.on || []).includes(x))),
     pulse: new Set(st0.pulse || []), tags: st0.tags || {}, hl: new Set(),
   };
   for (const e of go) { const E = V.edges[e.id]; if (E) { st.hl.add(E[0]); st.hl.add(E[1]); } }
@@ -388,7 +467,7 @@ function render() {
 
 function controls() {
   const mk = (box, items, cur, set) => { box.innerHTML = ""; for (const k in items) { const b = document.createElement("button"); b.type = "button"; b.className = "pill"; b.textContent = items[k].label; b.setAttribute("aria-pressed", k === cur); b.onclick = () => { set(k); stop(); step = 0; controls(); render(); }; box.appendChild(b); } };
-  mk($("views"), VIEWS, view, k => { view = k; scen = "normal"; });
+  mk($("views"), VIEWS, view, k => { view = k; scen = Object.keys(VIEWS[k].scenarios)[0]; });
   mk($("scen"), VIEWS[view].scenarios, scen, k => { scen = k; });
   $("legend").innerHTML = Object.values(PKT).map(([n, c]) => `<span style="--dot:${c}">${n}</span>`).join("");
 }
