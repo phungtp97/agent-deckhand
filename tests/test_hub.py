@@ -291,6 +291,7 @@ def git_repo(path: str) -> None:
 
 
 FAKE_AGY = """#!/bin/bash
+if [ "$1" = "--version" ]; then echo "fake agy 1.0"; exit 0; fi
 echo "fake agy: $*"
 if [ -n "$FAKE_AUTH" ]; then echo "Error: not logged in. Run agy login first."; exit 1; fi
 for i in 1 2 3; do echo "step $i"; sleep 0.3; done
