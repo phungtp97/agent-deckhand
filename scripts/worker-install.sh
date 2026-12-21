@@ -29,6 +29,18 @@ LABEL=dev.deckhand.worker
 PL="$HOME/Library/LaunchAgents/$LABEL.plist"
 UNIT="$HOME/.config/systemd/user/deckhand-worker.service"
 
+# launchd answers "Bootstrap failed: 5" while a just-removed job is still going away: wait, then retry.
+launchd_reload(){
+  local label="$1" plist="$2" dom="gui/$(id -u)" i
+  launchctl bootout "$dom/$label" 2>/dev/null || true
+  for i in $(seq 1 20); do launchctl print "$dom/$label" >/dev/null 2>&1 || break; sleep 0.5; done
+  for i in 1 2 3 4 5; do
+    launchctl bootstrap "$dom" "$plist" 2>/dev/null && return 0
+    sleep 1
+  done
+  launchctl bootstrap "$dom" "$plist"
+}
+
 if [ "$UNINSTALL" = 1 ]; then
   if [ "$(uname -s)" = Darwin ]; then
     launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true; rm -f "$PL"
@@ -84,8 +96,7 @@ if [ "$(uname -s)" = Darwin ]; then
   } > "$PL.tmp"
   plutil -lint "$PL.tmp" >/dev/null || { echo "generated plist is invalid: $PL.tmp"; exit 1; }
   mv "$PL.tmp" "$PL"
-  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-  launchctl bootstrap "gui/$(id -u)" "$PL"
+  launchd_reload "$LABEL" "$PL"
   log "launchd service $LABEL running; log: $LOGF"
   log "restart: launchctl kickstart -k gui/$(id -u)/$LABEL"
 else

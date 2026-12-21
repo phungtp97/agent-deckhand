@@ -73,7 +73,9 @@ if [ "$(uname -s)" = Darwin ]; then
 </dict></plist>
 EOF
   launchctl bootout "gui/$(id -u)/dev.deckhand.hub" 2>/dev/null || true
-  launchctl bootstrap "gui/$(id -u)" "$PL"
+  for i in $(seq 1 20); do launchctl print "gui/$(id -u)/dev.deckhand.hub" >/dev/null 2>&1 || break; sleep 0.5; done
+  for i in 1 2 3 4 5; do launchctl bootstrap "gui/$(id -u)" "$PL" 2>/dev/null && break; sleep 1; done
+  launchctl print "gui/$(id -u)/dev.deckhand.hub" >/dev/null 2>&1 || launchctl bootstrap "gui/$(id -u)" "$PL"
   log "launchd service dev.deckhand.hub started (log: $DATA_DIR/hub.log)"
 else
   UNIT=/etc/systemd/system/deckhand-hub.service
