@@ -209,7 +209,38 @@ class Setup:
         name = str(body.get("name") or "").strip().lower()
         if not _NAME_RE.match(name):
             raise SetupError("name: lowercase letters, digits, '-' or '_', up to 40 characters")
-        repos = [str(r).strip() for r in body.get("repos") or [] if str(r).strip()]
+        repos = self._check_repos(body.get("repos"))
+        if any(t.get("name") == name for t in self.cfg.tokens) and not body.get("rotate"):
+            raise SetupError(f"'{name}' exists: change its repos instead, or revoke it first to get a new token")
+        out: dict[str, str] = {}
+        self._save(lambda c: out.update(token=c.add_token(name, repos)))
+        return {"name": name, "token": out["token"], "repos": repos, "mcp_url": self.mcp_url(),
+                "prompt": coordinator_prompt(), "hook": f"HUB_MCP_URL={self.mcp_url()} python3 coordinator-poll.py"}
+
+    def set_token_repos(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Change what an existing coordinator may reach. The token itself stays the same."""
+        name = str(body.get("name") or "").strip().lower()
+        repos = self._check_repos(body.get("repos"))
+        if not any(t.get("name") == name for t in self.cfg.tokens):
+            raise SetupError(f"no token named '{name}'")
+
+        def change(c: HubConfig) -> None:
+            for t in c.tokens:
+                if t.get("name") == name:
+                    t["repos"] = repos
+        self._save(change)
+        return {"name": name, "repos": repos}
+
+    def remove_token(self, name: str) -> dict[str, Any]:
+        self._save(lambda c: setattr(c, "tokens", [t for t in c.tokens if t.get("name") != name]))
+        return {"removed": name}
+
+    def _check_repos(self, raw: Any) -> list[str]:
+        repos: list[str] = []
+        for r in raw or []:
+            r = str(r).strip()
+            if r and r not in repos:
+                repos.append(r)
         if not repos:
             raise SetupError("pick at least one repo (or '*' for every non-sensitive repo)")
         for r in repos:
@@ -217,14 +248,7 @@ class Setup:
                 raise SetupError(f"bad repo name: {r}")
             if r != "*" and self.sensitive(r):
                 raise SetupError(f"'{r}' is sensitive: coordinators never get it")
-        out: dict[str, str] = {}
-        self._save(lambda c: out.update(token=c.add_token(name, repos)))
-        return {"name": name, "token": out["token"], "repos": repos, "mcp_url": self.mcp_url(),
-                "prompt": coordinator_prompt(), "hook": f"HUB_MCP_URL={self.mcp_url()} python3 coordinator-poll.py"}
-
-    def remove_token(self, name: str) -> dict[str, Any]:
-        self._save(lambda c: setattr(c, "tokens", [t for t in c.tokens if t.get("name") != name]))
-        return {"removed": name}
+        return repos
 
     def _save(self, change: Callable[[HubConfig], None]) -> None:
         if not self.config_path:

@@ -206,6 +206,7 @@ class Hub:
                         "revoke": lambda b: hub.setup.revoke_worker(str(b.get("worker_id") or "")),
                         "shared": lambda b: hub.setup.set_shared(bool(b.get("allow"))),
                         "token": lambda b: hub.setup.add_token(b),
+                        "token_repos": lambda b: hub.setup.set_token_repos(b),
                         "token_remove": lambda b: hub.setup.remove_token(str(b.get("name") or "")),
                         "funnel": lambda b: hub.setup.funnel(),
                         "update": lambda b: hub.setup.update(bool(b.get("check"))),

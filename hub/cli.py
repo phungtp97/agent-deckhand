@@ -88,6 +88,15 @@ def cmd_token(a: argparse.Namespace) -> int:
         tok = cfg.add_token(a.name, repos, deny, a.allow_sensitive)
         cfg.save(a.config)
         print(json.dumps({"name": a.name, "token": tok, "repos": repos, "note": "Shown once. Store it in the coordinator's secret vault."}, indent=2))
+    elif a.action == "repos":  # change the scope, keep the token
+        repos = [r.strip() for r in (a.repos or "").split(",") if r.strip()]
+        hit = [t for t in cfg.tokens if t.get("name") == a.name]
+        if not hit or not repos:
+            print(f"usage: deckhand hub token repos --name <existing> --repos a,b (known: {[t.get('name') for t in cfg.tokens]})", file=sys.stderr)
+            return 2
+        hit[0]["repos"] = repos
+        cfg.save(a.config)
+        print(json.dumps({"name": a.name, "repos": repos, "note": "Token unchanged; a running hub picks this up."}, indent=2))
     elif a.action == "list":
         print(json.dumps([{k: v for k, v in t.items() if k != "sha256"} for t in cfg.tokens], indent=2))
     elif a.action == "remove":
@@ -209,7 +218,7 @@ def add_parser(sub) -> None:
     i.add_argument("--sensitive", help="Comma-separated repos no coordinator token may reach")
     i.set_defaults(func=cmd_init)
     t = hs.add_parser("token", help="Coordinator tokens (MCP bearer) with repo scope")
-    t.add_argument("action", choices=["add", "list", "remove"])
+    t.add_argument("action", choices=["add", "repos", "list", "remove"])
     t.add_argument("--name", default="muse")
     t.add_argument("--repos", help="Comma-separated repos in scope ('*' = all non-sensitive)")
     t.add_argument("--deny", help="Comma-separated repos to exclude")

@@ -62,7 +62,7 @@ that lets `tag:hub` reach `tag:worker`, the hub cannot open connections to the M
    - `curl -i https://<vm>.<tailnet>.ts.net/ui` must not show the hub UI.
 5. **Setup page.** On the VM run `./deckhand hub setup-link` and open the link it prints on a device in your tailnet (one use, 10 minutes; the page then stays open for 1 hour). From there:
    - **➕ Add a worker**: type its id (e.g. `mac-c`) and its repos, press *Make join code*, and paste the command it shows on the new Mac. `deckhand join` trades the one-time code (15 minutes) for that worker's **own key**, saves it to `~/.config/deckhand/worker.secret` and installs the launchd/systemd service. No scp.
-   - **🤖 Coordinators**: pick the repos, press *Create token*. It shows the token once, the MCP URL, the prompt and the wake-up hook, and offers `coordinator-poll.py` for download. *Revoke* gives that coordinator 401 at once.
+   - **🤖 Coordinators**: pick the repos, press *Create token*. It shows the token once, the MCP URL, the prompt and the wake-up hook, and offers `coordinator-poll.py` for download. ✏️ *Repos* changes what an existing coordinator may reach and keeps its token (CLI: `./deckhand hub token repos --name muse --repos a,b`). *Revoke* gives that coordinator 401 at once.
    - **🖥️ Workers**: who is online, which key each one uses, and *Revoke* (disconnects it now; it can come back only by joining again).
    - **Shared secret**: workers set up before join codes still use `worker.secret`. Once each of them has joined again, turn it off here.
    - **🩺 Hub**: *Check Funnel* (warns if anything but `/mcp` is public), *Check for updates*, *Update and restart*.

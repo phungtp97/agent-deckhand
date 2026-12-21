@@ -715,6 +715,14 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         self.assertIn("inbox_next", tok["prompt"])
         self.assertEqual(await asyncio.to_thread(rpc, tok["token"]), 200)
         self.assertEqual(await asyncio.to_thread(rpc, self.token), 200)  # existing tokens kept
+        # changing its repos keeps the token; creating it again is refused
+        st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/token", {"name": "coord", "repos": ["demo2"]}, cookie)
+        self.assertEqual(st, 400)
+        st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/token_repos", {"name": "coord", "repos": ["demo", "demo2"]}, cookie)
+        self.assertEqual(json.loads(raw)["repos"], ["demo", "demo2"])
+        self.assertEqual(self.hub.cfg.principal_for_token(tok["token"]).repos, ["demo", "demo2"])
+        st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/token_repos", {"name": "coord", "repos": ["work-repo"]}, cookie)
+        self.assertEqual(st, 400)
         await asyncio.to_thread(call, "POST", "/api/setup/token_remove", {"name": "coord"}, cookie)
         self.assertEqual(await asyncio.to_thread(rpc, tok["token"]), 401)
 

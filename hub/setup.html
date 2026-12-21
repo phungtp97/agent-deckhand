@@ -179,10 +179,12 @@ async function load() {
   for (const t of state.tokens) {
     tk.append(el("div", { class: "item" },
       el("div", {}, el("div", { class: "name" }, `🔑 ${t.name}`), el("div", { class: "meta" }, `repos: ${t.repos.join(", ")}`)),
+      el("div", { class: "row" },
+      el("button", { onclick: () => { $("tname").value = t.name; syncTokenForm(); $("tname").scrollIntoView({ behavior: "smooth", block: "center" }); } }, "✏️ Repos"),
       el("button", { class: "danger", onclick: async () => {
         if (!confirm(`Revoke the token '${t.name}'? The coordinator using it gets 401 from now on.`)) return;
         try { await api("/api/setup/token_remove", { name: t.name }); load(); } catch (e) { alert(e.message); }
-      } }, "Revoke")));
+      } }, "Revoke"))));
   }
   const rc = $("repo-checks");
   rc.replaceChildren();
@@ -192,7 +194,20 @@ async function load() {
     rc.append(el("label", {}, box, r.sensitive ? `🔒 ${r.name}` : r.name));
   }
   if (!state.repos.length) rc.append(el("span", { class: "meta" }, "No repos reported by workers yet: type them below."));
+  syncTokenForm();
 }
+
+// Typing the name of an existing token switches the form to "change its repos" (same token).
+function syncTokenForm() {
+  if (!state) return;
+  const t = state.tokens.find((x) => x.name === $("tname").value.trim().toLowerCase());
+  $("token-btn").textContent = t ? "Save repos (token stays the same)" : "Create token";
+  if (!t) return;
+  const known = new Set(state.repos.map((r) => r.name));
+  document.querySelectorAll("#repo-checks input").forEach((b) => { b.checked = t.repos.includes(b.value); });
+  $("extra-repos").value = t.repos.filter((r) => !known.has(r)).join(", ");
+}
+$("tname").addEventListener("input", syncTokenForm);
 
 document.querySelectorAll("input[name=scope]").forEach((r) => r.addEventListener("change", () => {
   const root = document.querySelector("input[name=scope]:checked").value === "root";
@@ -225,8 +240,18 @@ $("token-btn").addEventListener("click", async () => {
   $("token-err").textContent = "";
   const repos = [...document.querySelectorAll("#repo-checks input:checked")].map((b) => b.value)
     .concat($("extra-repos").value.split(",").map((s) => s.trim()).filter(Boolean));
+  const name = $("tname").value.trim().toLowerCase();
+  if (state.tokens.some((x) => x.name === name)) {
+    try {
+      const r = await api("/api/setup/token_repos", { name, repos });
+      $("token-out").replaceChildren(el("p", { class: "ok" }, `✅ ${r.name} can now reach: ${r.repos.join(", ")}. Nothing to change in the coordinator.`));
+      $("token-out").classList.remove("hidden");
+      load();
+    } catch (e) { $("token-err").textContent = e.message; }
+    return;
+  }
   try {
-    const t = await api("/api/setup/token", { name: $("tname").value.trim(), repos });
+    const t = await api("/api/setup/token", { name, repos });
     const out = $("token-out");
     out.replaceChildren(
       el("p", {}, "🔑 Shown once. Put it straight into the coordinator's secret vault; never paste it in Discord or a chat."),
