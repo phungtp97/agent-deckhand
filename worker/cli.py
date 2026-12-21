@@ -351,6 +351,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_conn.add_argument("--repos-root", default=os.environ.get("REPOS_ROOT"), help="Open workspace: every repo under this folder")
     p_conn.set_defaults(func=_cmd_connect)
 
+    p_join = sub.add_parser("join", help="Join a hub with a one-time code from its setup page, and install the worker service")
+    p_join.add_argument("hub", help="Hub address in the tailnet, e.g. http://deckhand-hub:8701")
+    p_join.add_argument("code", help="Join code (dhj_…), one use, 15 minutes")
+    p_join.add_argument("--no-service", action="store_true", help="Only save the key; print the connect command")
+    p_join.set_defaults(func=lambda a: __import__("worker.join", fromlist=["join"]).join(a.hub, a.code, service=not a.no_service))
+
     p_srv = sub.add_parser("serve", help="Run standalone HTTP API + Streamable HTTP MCP server (VPS/Tailscale/SSH)")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8701)

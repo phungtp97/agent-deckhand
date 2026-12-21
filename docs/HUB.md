@@ -58,25 +58,31 @@ that lets `tag:hub` reach `tag:worker`, the hub cannot open connections to the M
    It asks once for the Discord bot token (hidden input) and installs a systemd service.
 4. **Funnel, `/mcp` only.** Run `sudo tailscale funnel --bg --set-path /mcp http://127.0.0.1:8702/mcp`.
    Check it from outside the tailnet:
-   - `curl -i https://<vm>.<tailnet>.ts.net/mcp` returns 401;
+   - `curl -i -X POST https://<vm>.<tailnet>.ts.net/mcp` returns 401 (a plain GET gets 404: only POST is served);
    - `curl -i https://<vm>.<tailnet>.ts.net/ui` must not show the hub UI.
-5. **Coordinator token.** Run `./deckhand hub token add --name muse --repos repo1,repo2`. Store the printed token in Muse's vault for the Funnel host.
-6. **Workers (each Mac).**
+5. **Setup page.** On the VM run `./deckhand hub setup-link` and open the link it prints on a device in your tailnet (one use, 10 minutes; the page then stays open for 1 hour). From there:
+   - **➕ Add a worker**: type its id (e.g. `mac-c`) and its repos, press *Make join code*, and paste the command it shows on the new Mac. `deckhand join` trades the one-time code (15 minutes) for that worker's **own key**, saves it to `~/.config/deckhand/worker.secret` and installs the launchd/systemd service. No scp.
+   - **🤖 Coordinators**: pick the repos, press *Create token*. It shows the token once, the MCP URL, the prompt and the wake-up hook, and offers `coordinator-poll.py` for download. *Revoke* gives that coordinator 401 at once.
+   - **🖥️ Workers**: who is online, which key each one uses, and *Revoke* (disconnects it now; it can come back only by joining again).
+   - **Shared secret**: workers set up before join codes still use `worker.secret`. Once each of them has joined again, turn it off here.
+   - **🩺 Hub**: *Check Funnel* (warns if anything but `/mcp` is public), *Check for updates*, *Update and restart*.
+
+   The page is served on the tailnet listener only, never through Funnel. The CLI still works: `./deckhand hub token add --name muse --repos repo1,repo2` (a running hub picks it up without a restart).
+6. **Workers (each Mac), by hand.** Only if you don't use the setup page:
    - Copy the secret: `scp vm:~/.local/share/deckhand-hub/worker.secret ~/.config/deckhand/worker.secret && chmod 600 ~/.config/deckhand/worker.secret`.
-   - Connect:
-     ```bash
-     WORKER_SECRET_FILE=~/.config/deckhand/worker.secret ./deckhand connect \
-       --url ws://<vm tailnet name>:8700/worker --worker-id mac-b --repos-root ~/code
-     ```
-   - To keep it running (launchd on macOS, systemd --user on Linux; copies the secret if missing):
-     `scripts/worker-install.sh --hub <vm tailnet name> --worker-id mac-b --allow-repo <repo>` (or `--repos-root ~/code`). Log: `~/.local/share/remote-worker/worker.log`.
+   - Keep it running: `scripts/worker-install.sh --hub <vm tailnet name> --worker-id mac-b --allow-repo <repo>` (or `--repos-root ~/code`). Log: `~/.local/share/remote-worker/worker.log`.
    - `--repos-root` makes every repo under that folder available (open workspace). Use `--allow-repo` for a strict list instead.
 7. **Discord.** Use a bot of its own, with the Message Content intent enabled. Mention it in the channel: `@bot workers`.
-8. **Muse.**
-   - Approve the Funnel host once.
-   - Paste [coordinator-prompt.md](coordinator-prompt.md).
-   - Add a hook that runs `scripts/coordinator-poll.py` every 5 s, with `HUB_MCP_URL=https://<vm>.<tailnet>.ts.net/mcp`.
-   - Then stop `muse-discord`: the hub bot owns Discord now.
+8. **Muse.** Replace the PoC wiring (Muse talking to Discord itself and to one Mac's `deckhand serve`) with the hub:
+   1. **Remove the old parts in Muse.** Ask Muse to stop and delete the `muse-discord` setup:
+      - the `monitor.py` gateway process and its hooks (`watchdog`, `mention-watch`, the side-chat worker);
+      - the bot token file `~/.config/muse-discord/bot_token` in Muse's VM. The hub bot owns Discord now; two gateway connections on one token fight each other;
+      - the old MCP server entry for the single Mac (`deckhand serve`) and its token in the vault.
+   2. **Stop the old server on the Mac** that ran `./deckhand serve` (and whatever exposed it: Funnel path, tunnel, launchd job). Workers only need `deckhand connect` now.
+   3. **Add the hub.** In Muse, add the MCP server `https://<vm>.<tailnet>.ts.net/mcp`, store the token from the setup page (step 5) in the vault for that host, and approve the host once ("Always allow").
+   4. **Paste** [coordinator-prompt.md](coordinator-prompt.md) as Muse's instructions for this project.
+   5. **Wake-up hook.** Give Muse [scripts/coordinator-poll.py](../scripts/coordinator-poll.py) and a hook that runs it every 5 s with `HUB_MCP_URL=https://<vm>.<tailnet>.ts.net/mcp` (no `HUB_TOKEN`: the vault adds the header). Exit 0 starts a session whose first step is `inbox_next`; exit 2 means the hub is down.
+   6. **Check.** In Discord, mention the bot with a plain sentence (not `run`), e.g. `@bot which workers are online?`. The bot answers "Got it (#id)" at once and Muse replies under it, within about a minute when warm.
 
 xfarm profile: run `scripts/hub-install.sh xfarm`. Everything stays on 127.0.0.1. Point the local coordinator's MCP client at `http://127.0.0.1:8701/mcp` with a token from step 5.
 

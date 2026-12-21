@@ -120,6 +120,7 @@ class HubConfig:
     allow_test_kinds: bool = False
     auto_update_workers: bool = True  # a worker on the hub's branch but another commit is told to update when it connects
     timezone: str = "UTC"             # cron schedules are written in this timezone, e.g. Asia/Ho_Chi_Minh
+    allow_shared_secret: bool = True  # workers without their own key (from `deckhand join`) may use worker.secret
 
     @classmethod
     def load(cls, path: str = DEFAULT_CONFIG_PATH) -> "HubConfig":
@@ -143,6 +144,19 @@ class HubConfig:
             json.dump(self.__dict__, f, indent=2)
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+
+    def reload_tokens(self, path: str) -> bool:
+        """Pick up tokens added or removed by the CLI while the hub runs. True when they changed."""
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f)
+        except (OSError, ValueError):
+            return False
+        toks = list(raw.get("tokens") or [])
+        changed = toks != self.tokens or bool(raw.get("allow_shared_secret", True)) != self.allow_shared_secret
+        self.tokens = toks
+        self.allow_shared_secret = bool(raw.get("allow_shared_secret", True))
+        return changed
 
     # ---- secrets -----------------------------------------------------------------------------
     def worker_secret(self) -> str:

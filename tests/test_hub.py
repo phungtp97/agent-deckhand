@@ -195,6 +195,17 @@ class HubUnit(unittest.TestCase):
         # delegate_agent maps to agent.run
         r = json.loads(m.call("delegate_agent", {"repo": "demo", "prompt": "x"}, ALL)["content"][0]["text"])
         self.assertEqual(self.state.store.task(r["task_id"])["kind"], "agent.run")
+        # mode passes through; a task waiting for a human approval says so and is not "stalled"
+        r = json.loads(m.call("run", {"repo": "demo", "prompt": "x", "mode": "ask"}, ALL)["content"][0]["text"])
+        tid = r["task_id"]
+        self.assertEqual(self.state.store.task(tid)["params"]["mode"], "ask")
+        self.state.store.update_task(tid, status="running", last_event_at=time.time() - 3600)
+        self.state.store.meta_set(f"perm:{tid}", json.dumps({"request_id": 1, "title": "Run flutter pub get", "detail": "network"}))
+        st = json.loads(m.call("task_status", {"task_id": tid}, ALL)["content"][0]["text"])
+        self.assertEqual(st["waiting_for_human_approval"]["title"], "Run flutter pub get")
+        self.assertNotIn(tid, [t["task_id"] for t in self.state.sweep()])
+        self.state.store.meta_del(f"perm:{tid}")
+        self.assertIn(tid, [t["task_id"] for t in self.state.sweep()])
 
     def test_scheduler(self):
         self.assertTrue(cron_matches("0 9 * * *", 1766282400, "Asia/Ho_Chi_Minh"))  # 2025-12-21 02:00 UTC = 09:00 ICT
@@ -615,6 +626,110 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         body = json.loads(r["result"]["content"][0]["text"])
         self.assertEqual(body["status"], "succeeded", body)
         self.assertIn("hello demo", json.dumps(body["result"]))
+
+    async def test_setup_page_join_tokens_and_revoke(self):
+        import http.client
+
+        from hub.config import HubConfig
+        from hub.setup import make_setup_link
+        from worker.join import install_args, redeem
+
+        cfg_path = os.path.join(self.tmp, "hub.json")
+        self.cfg.save(cfg_path)
+        self.hub.config_path = self.hub.setup.config_path = cfg_path
+        self.hub._cfg_mtime = self.hub._mtime()
+        port = self.hub.api_port
+
+        def call(method, path, body=None, cookie="", csrf=True):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            h = {"Content-Type": "application/json"}
+            if cookie:
+                h["Cookie"] = cookie
+            if csrf:
+                h["X-Deckhand"] = "1"
+            c.request(method, path, json.dumps(body).encode() if body is not None else None, h)
+            r = c.getresponse()
+            data = r.read()
+            c.close()
+            return r.status, dict(r.getheaders()), data
+
+        # the page is locked without a session; a setup link opens it once
+        self.assertEqual((await asyncio.to_thread(call, "GET", "/setup"))[0], 401)
+        link = make_setup_link(self.hub.store, self.cfg, "127.0.0.1")
+        path = "/setup?" + link["url"].split("/setup?", 1)[1]
+        st, hdr, _ = await asyncio.to_thread(call, "GET", path)
+        self.assertEqual(st, 303)
+        cookie = hdr["Set-Cookie"].split(";")[0]
+        self.assertIn("HttpOnly", hdr["Set-Cookie"])
+        self.assertEqual((await asyncio.to_thread(call, "GET", path))[0], 403)  # one use
+        self.assertEqual((await asyncio.to_thread(call, "GET", "/setup", None, cookie))[0], 200)
+        # calls need the cookie and the custom header
+        self.assertEqual((await asyncio.to_thread(call, "POST", "/api/setup/join", {"worker_id": "mac-c", "allow": ["demo"]}, cookie, False))[0], 401)
+        self.assertEqual((await asyncio.to_thread(call, "POST", "/api/setup/join", {"worker_id": "Bad Id", "allow": ["demo"]}, cookie))[0], 400)
+        st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/join", {"worker_id": "mac-c", "allow": ["demo"]}, cookie)
+        self.assertEqual(st, 200, raw)
+        j = json.loads(raw)
+        code = j["command"].split()[-1]
+        self.assertIn("./deckhand join http://127.0.0.1:", j["command"])
+
+        # the new machine trades the code for its own key, once
+        out = await asyncio.to_thread(redeem, f"http://127.0.0.1:{port}", code)
+        self.assertEqual(out["worker_id"], "mac-c")
+        self.assertIn("--allow-repo", install_args(out))
+        with self.assertRaises(SystemExit):
+            await asyncio.to_thread(redeem, f"http://127.0.0.1:{port}", code)
+        self.assertEqual(self.hub.state.secret_for("mac-c"), out["secret"])
+
+        # it connects with its own key; the shared secret no longer works for that id
+        self.spawn("mac-c", extra_env={"WORKER_SECRET": out["secret"]})
+        await self.registered("mac-c")
+        from hub.core import proof
+        with self.assertRaises(PermissionError):
+            self.hub.state.verify_hello("n", {"worker_id": "mac-c", "session_id": "s", "cnonce": "c", "proof": proof(SECRET, "n", "mac-c", "s")})
+        st, _, raw = await asyncio.to_thread(call, "GET", "/api/setup/state", None, cookie)
+        auth = {w["worker_id"]: w["auth"] for w in json.loads(raw)["workers"]}
+        self.assertEqual(auth["mac-c"], "own key")
+
+        # revoke: disconnected now, refused afterwards
+        st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/revoke", {"worker_id": "mac-c"}, cookie)
+        self.assertEqual(st, 200, raw)
+        await self.until(lambda: not (self.hub.store.worker("mac-c") or {}).get("online"))
+        self.assertIsNone(self.hub.state.secret_for("mac-c"))
+
+        # coordinator token from the page works at once; revoking it gives 401
+        def rpc(token):
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode(),
+                                         headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"}, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+
+        st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/token", {"name": "coord", "repos": ["work-repo"]}, cookie)
+        self.assertEqual(st, 400)  # sensitive repo refused
+        st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/token", {"name": "coord", "repos": ["demo"]}, cookie)
+        tok = json.loads(raw)
+        self.assertTrue(tok["token"].startswith("dhk_"))
+        self.assertIn("inbox_next", tok["prompt"])
+        self.assertEqual(await asyncio.to_thread(rpc, tok["token"]), 200)
+        self.assertEqual(await asyncio.to_thread(rpc, self.token), 200)  # existing tokens kept
+        await asyncio.to_thread(call, "POST", "/api/setup/token_remove", {"name": "coord"}, cookie)
+        self.assertEqual(await asyncio.to_thread(rpc, tok["token"]), 401)
+
+        # a token added by the CLI while the hub runs works without a restart
+        c2 = HubConfig.load(cfg_path)
+        cli_tok = c2.add_token("cli", ["demo"])
+        time.sleep(0.01)
+        c2.save(cfg_path)
+        os.utime(cfg_path, None)
+        self.assertEqual(await asyncio.to_thread(rpc, cli_tok), 200)
+
+        # shared secret off: a worker without its own key is refused
+        await asyncio.to_thread(call, "POST", "/api/setup/shared", {"allow": False}, cookie)
+        self.assertFalse(self.hub.cfg.allow_shared_secret)
+        self.assertIsNone(self.hub.state.secret_for("mac-z"))
+        self.assertFalse(HubConfig.load(cfg_path).allow_shared_secret)
 
 
 if __name__ == "__main__":

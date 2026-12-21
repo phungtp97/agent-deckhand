@@ -105,10 +105,9 @@ cat /tmp/deckhand-hub-init.json
 cat <<EOF
 
 Next steps
-1. Coordinator token:   $HERE/deckhand hub token add --name muse --repos <repo1,repo2>
-2. Each worker Mac:     copy $DATA_DIR/worker.secret to the Mac (scp, mode 600), then
-                        WORKER_SECRET_FILE=~/.config/deckhand/worker.secret ./deckhand connect \\
-                          --url ws://<this hub's tailnet name>:8700/worker --repos-root ~/code
+1. Setup page:         $HERE/deckhand hub setup-link   (one-time link: add workers with a join
+                        code, create coordinator tokens, check Funnel; tailnet only)
+2. Each worker Mac:     paste the join command the setup page gives you
 EOF
 if [ "$PROFILE" = personal ]; then cat <<EOF
 3. Public /mcp only:    sudo tailscale funnel --bg --set-path /mcp http://127.0.0.1:8702/mcp

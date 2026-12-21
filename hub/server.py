@@ -28,11 +28,19 @@ from hub.config import HubConfig, Principal, is_private_bind
 from hub.core import HubState, proof, public_task
 from hub.mcp import HubMcp, Notifier
 from hub.scheduler import Scheduler, digest
+from hub.setup import COOKIE, CSRF_HEADER, SESSION_TTL_S, Setup, SetupError, poll_script
 from hub.store import Store
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 UI_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui.html")
+SETUP_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "setup.html")
+SETUP_LOCKED = (
+    "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<title>Hub setup</title><body style='font:16px system-ui;max-width:560px;margin:40px auto;padding:0 16px'>"
+    "<h1>🔒 Hub setup</h1><p>{msg}</p><p>On the hub, run:</p><pre>./deckhand hub setup-link</pre>"
+    "<p>and open the link it prints (one use, valid 10 minutes).</p>"
+)
 
 
 class _Server(ThreadingHTTPServer):
@@ -45,7 +53,8 @@ def artifact_proof(secret: str, wid: str, tid: str, name: str, sha: str) -> str:
 
 
 class Hub:
-    def __init__(self, cfg: HubConfig, secret: str, store: Store | None = None, notifier: Notifier | None = None):
+    def __init__(self, cfg: HubConfig, secret: str, store: Store | None = None, notifier: Notifier | None = None,
+                 config_path: str = "", restart=None):
         for h in (cfg.bind,):
             if not is_private_bind(h):
                 raise ValueError(f"refusing to bind '{h}': use 127.0.0.1 or this machine's Tailscale IP")
@@ -64,6 +73,15 @@ class Hub:
         self.ws_server = None
         self.state.listeners.append(self._on_event)
         self.scheduler = Scheduler(self.state, cfg.timezone, self._post_default)
+        self.config_path = config_path
+        self._cfg_mtime = self._mtime()
+        self.setup = Setup(self, config_path, restart)
+
+    def _mtime(self) -> float:
+        try:
+            return os.path.getmtime(self.config_path) if self.config_path else 0.0
+        except OSError:
+            return 0.0
 
     # ---- outbox push -------------------------------------------------------------------------
     def _on_event(self, event: str, task: dict[str, Any], extra: dict[str, Any]) -> None:
@@ -141,6 +159,10 @@ class Hub:
     # ---- HTTP --------------------------------------------------------------------------------
     def principal(self, auth: str) -> Principal | None:
         tok = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        m = self._mtime()
+        if m != self._cfg_mtime:  # `deckhand hub token add/remove` ran while the hub was up
+            self._cfg_mtime = m
+            self.cfg.reload_tokens(self.config_path)
         return self.cfg.principal_for_token(tok)
 
     def make_handler(self, public: bool):
@@ -172,7 +194,76 @@ class Hub:
                 u = urlparse(self.path)
                 if u.path.rstrip("/") == "/mcp":
                     return self._mcp()
+                if public:
+                    return self._json(404, {"error": "not found"})
+                if u.path == "/api/join":
+                    return self._setup_call(lambda b: hub.setup.redeem_join(str(b.get("code") or "")), need_session=False)
+                if u.path.startswith("/api/setup/"):
+                    action = u.path[len("/api/setup/"):]
+                    host = self.headers.get("Host", "")
+                    calls = {
+                        "join": lambda b: hub.setup.new_join(b, host),
+                        "revoke": lambda b: hub.setup.revoke_worker(str(b.get("worker_id") or "")),
+                        "shared": lambda b: hub.setup.set_shared(bool(b.get("allow"))),
+                        "token": lambda b: hub.setup.add_token(b),
+                        "token_remove": lambda b: hub.setup.remove_token(str(b.get("name") or "")),
+                        "funnel": lambda b: hub.setup.funnel(),
+                        "update": lambda b: hub.setup.update(bool(b.get("check"))),
+                    }
+                    if action in calls:
+                        return self._setup_call(calls[action])
                 return self._json(404, {"error": "not found"})
+
+            def _setup_call(self, fn, need_session: bool = True):
+                if need_session:
+                    # the cookie proves who you are; the custom header proves the call comes from the page itself
+                    if not hub.setup.session_ok(self.headers.get("Cookie", "")) or self.headers.get(CSRF_HEADER) != "1":
+                        return self._json(401, {"error": "setup session missing or expired: run `deckhand hub setup-link`"})
+                try:
+                    body = json.loads(self._body(64 * 1024) or b"{}")
+                    if not isinstance(body, dict):
+                        raise ValueError("expected a JSON object")
+                    return self._json(200, fn(body))
+                except (SetupError, ValueError) as e:
+                    return self._json(400, {"error": str(e)})
+
+            def _html(self, code: int, body: bytes, headers: dict[str, str] | None = None):
+                self.send_response(code)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _setup_page(self, u):
+                link = parse_qs(u.query).get("t", [""])[0]
+                if link:
+                    sess = hub.setup.open_session(link)
+                    if not sess:
+                        return self._html(403, SETUP_LOCKED.format(msg="This link was already used or has expired.").encode())
+                    self.send_response(303)
+                    self.send_header("Location", "/setup")
+                    self.send_header("Set-Cookie", f"{COOKIE}={sess}; Max-Age={SESSION_TTL_S}; Path=/; HttpOnly; SameSite=Strict")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.end_headers()
+                    return
+                if not hub.setup.session_ok(self.headers.get("Cookie", "")):
+                    return self._html(401, SETUP_LOCKED.format(msg="You need a fresh setup link.").encode())
+                if u.path == "/setup/coordinator-poll.py":
+                    body = poll_script()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/x-python; charset=utf-8")
+                    self.send_header("Content-Disposition", "attachment; filename=coordinator-poll.py")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    return self.wfile.write(body)
+                with open(SETUP_HTML, "rb") as f:
+                    return self._html(200, f.read())
 
             def _mcp(self):
                 p = hub.principal(self.headers.get("Authorization", ""))
@@ -203,6 +294,12 @@ class Hub:
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     return self.wfile.write(body)
+                if u.path in ("/setup", "/setup/coordinator-poll.py"):
+                    return self._setup_page(u)
+                if u.path == "/api/setup/state":
+                    if not hub.setup.session_ok(self.headers.get("Cookie", "")):
+                        return self._json(401, {"error": "setup session missing or expired"})
+                    return self._json(200, hub.setup.state())
                 if u.path == "/api/latency":
                     days = float(parse_qs(u.query).get("days", ["7"])[0])
                     return self._json(200, hub.store.latency_summary(days))
@@ -228,8 +325,9 @@ class Hub:
                 q = parse_qs(u.query)
                 tid, name = q.get("task_id", [""])[0], _SAFE_NAME.sub("_", q.get("name", [""])[0])[:120]
                 wid, sha = self.headers.get("X-Worker-Id", ""), self.headers.get("X-Sha256", "").lower()
-                want = artifact_proof(hub.secret, wid, tid, name, sha)
-                if not (tid and name and wid and sha) or not hmac.compare_digest(self.headers.get("X-Proof", ""), want):
+                key = hub.state.secret_for(wid) if wid else None
+                want = artifact_proof(key, wid, tid, name, sha) if key else ""
+                if not (tid and name and wid and sha and want) or not hmac.compare_digest(self.headers.get("X-Proof", ""), want):
                     return self._json(401, {"error": "bad artifact proof"})
                 t = hub.store.task(tid)
                 if not t or t["worker_id"] != wid:

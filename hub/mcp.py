@@ -67,7 +67,9 @@ HUB_TOOLS: list[dict[str, Any]] = [
                 "agent": {"type": "string", "enum": ["agy", "codex", "claude"], "default": "agy"},
                 "branch": {"type": "string", "description": "Work branch (never main/master/release)."},
                 "model": {"type": "string"},
-                "timeout_s": {"type": "integer", "default": 1800},
+                "timeout_s": {"type": "integer", "default": 1800, "description": "Time limit, up to 14400 (4 h)."},
+                "mode": {"type": "string", "enum": ["auto", "edits", "ask"], "default": "auto",
+                         "description": "auto: safe commands run, risky ones ask the human in Discord; edits: only file edits run on their own; ask: every step asks."},
                 "queue": {"type": "boolean", "default": False, "description": "Wait for a fitting worker instead of failing now."},
                 **_WID,
             },
@@ -269,7 +271,7 @@ class HubMcp:
                     st.latency("coordinator_reply_s", time.time() - inbox["created_at"], f"inbox:{inbox['id']}")
             return {"ok": True, **out}
         if name == "run":
-            params = {k: a[k] for k in ("repo", "prompt", "agent", "branch", "model", "timeout_s") if a.get(k) is not None}
+            params = {k: a[k] for k in ("repo", "prompt", "agent", "branch", "model", "timeout_s", "mode") if a.get(k) is not None}
             params.setdefault("agent", "agy")
             t = hub.submit("agent.run", params, p, a.get("worker_id"), origin={"via": "mcp", "by": p.name}, queue=bool(a.get("queue")))
             return {"task_id": t["task_id"], "worker_id": t["worker_id"], "status": t["status"], "poll_tool": "task_status"}
@@ -280,7 +282,11 @@ class HubMcp:
                 t = st.task(str(a["task_id"]))
                 if not t:
                     raise KeyError(a["task_id"])
-                return public_task(t)
+                out = public_task(t)
+                req = hub.pending_permission(t["task_id"])
+                if req:  # only the human answers these, with the buttons in Discord
+                    out["waiting_for_human_approval"] = {"title": req.get("title"), "detail": req.get("detail")}
+                return out
             return {"tasks": [public_task(t) for t in st.tasks(limit=25)]}
         if name == "task_log":
             return hub.task_log(str(a["task_id"]), int(a.get("tail", 100)))
@@ -317,7 +323,7 @@ class HubMcp:
         if tool not in WORKER_TOOL_NAMES:
             raise KeyError(f"worker tool '{tool}'")
         if tool == "delegate_agent":
-            params = {k: args[k] for k in ("repo", "prompt", "agent", "branch", "model", "timeout_s") if args.get(k) is not None}
+            params = {k: args[k] for k in ("repo", "prompt", "agent", "branch", "model", "timeout_s", "mode") if args.get(k) is not None}
             params.setdefault("agent", "agy")
             t = self.hub.submit("agent.run", params, p, wid, origin={"via": "mcp", "by": p.name})
             return {"task_id": t["task_id"], "worker_id": t["worker_id"], "status": t["status"], "poll_tool": "task_status"}

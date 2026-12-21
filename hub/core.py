@@ -185,9 +185,18 @@ class HubState:
                 pass
 
     # ---- worker protocol ---------------------------------------------------------------------
+    def secret_for(self, wid: str) -> str | None:
+        """The key this worker signs with: its own (from `deckhand join`), else the shared one if allowed.
+        A revoked key locks the worker out until it joins again."""
+        k = self.store.worker_key(wid)
+        if k:
+            return None if k.get("revoked_at") else k["secret"]
+        return self.secret if self.cfg.allow_shared_secret else None
+
     def verify_hello(self, nonce: str, msg: dict[str, Any]) -> dict[str, Any]:
         wid, sid, cnonce = msg["worker_id"], msg["session_id"], msg["cnonce"]
-        if not hmac.compare_digest(msg.get("proof", ""), proof(self.secret, nonce, wid, sid)):
+        key = self.secret_for(str(wid))
+        if not key or not hmac.compare_digest(msg.get("proof", ""), proof(key, nonce, wid, sid)):
             raise PermissionError("invalid worker proof")
         prev = self.store.worker(wid)
         resumed = bool(prev and prev["session_id"] == sid)
@@ -198,7 +207,7 @@ class HubState:
         self.store.upsert_worker(wid, **fields)
         running, finished = msg.get("running_tasks") or [], msg.get("finished_tasks") or []
         self._resume_tasks(wid, running, finished)
-        return {"type": "welcome", "resumed": resumed, "worker_acked_seq": acked, "proof": proof(self.secret, "orch", cnonce),
+        return {"type": "welcome", "resumed": resumed, "worker_acked_seq": acked, "proof": proof(key, "orch", cnonce),
                 "features": ["worker.alert", "permission"], "adopt": self.adoptable(wid, running, finished)}
 
     def adoptable(self, wid: str, running: list[str], finished: list[str]) -> list[dict[str, Any]]:
@@ -582,6 +591,8 @@ class HubState:
         newly = []
         for t in self.store.active_tasks():
             if t["status"] != "running" or t.get("blocked_reason"):
+                continue
+            if self.pending_permission(t["task_id"]):  # quiet because it waits for the human, not stuck
                 continue
             if now - float(t["last_event_at"]) > self.cfg.stall_after_s:
                 mins = int((now - float(t["last_event_at"])) // 60)

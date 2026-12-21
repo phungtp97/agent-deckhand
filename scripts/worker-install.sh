@@ -4,8 +4,9 @@
 #   scripts/worker-install.sh --hub deckhand-hub.tail9bbaab.ts.net --worker-id mac-b \
 #     --allow-repo deckhand-sandbox [--allow-repo other] [--repos-root ~/code]
 #
-# The worker secret is read from ~/.config/deckhand/worker.secret; if it is missing the script
-# copies it from the hub over Tailscale SSH (--hub-ssh, default ubuntu@<first label of --hub>).
+# Easiest: `./deckhand join <hub> <code>` (code from the hub's setup page) saves this worker's own key
+# and runs this script for you. Otherwise the key is read from ~/.config/deckhand/worker.secret; if it
+# is missing the script copies the shared one from the hub over SSH (--hub-ssh, default ubuntu@<hub>).
 # PATH and Android/Flutter/Java variables are taken from the shell you run this in, so the
 # service sees the same tools (agy, codex, claude, tmux, adb, flutter) as your terminal.
 #

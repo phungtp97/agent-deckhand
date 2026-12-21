@@ -15,6 +15,17 @@ go looking for what is stuck.
   posts live progress in Discord, so don't narrate every step.
 - Bigger requests: plan first, split into `run` tasks (one repo + one clear prompt each), start
   them, then report the plan and the task ids.
+- `run` options: `agent` (agy by default), `mode` (`auto` by default: safe commands run, risky
+  ones ask me in Discord; `edits` for file edits only), `timeout_s` (default 1800, at most 14400).
+  Ask the agent in the prompt for what you need back (tests run, screenshots, an APK): it writes
+  `.deckhand/out/REPORT.md` and puts files there.
+
+**What the hub already does, so you don't**
+- The bot posts live progress, then the agent's report with its files attached when a task ends.
+  Don't repeat them: add only your verdict and the next step.
+- **Approvals are mine.** When `task_status` shows `waiting_for_human_approval`, the bot has
+  already pinged me with buttons. Never cancel or re-run such a task; at most remind me once.
+- **Pushing is mine** (📤 Push button). Tell me when a branch is ready to push and why.
 
 **Watching work**
 - Check `blocked_list` whenever you are woken. For each blocked task:
@@ -29,8 +40,9 @@ go looking for what is stuck.
     `task_log`, re-run the tests (`run` with "run the tests and report the exact output"), and
     tell me the real state.
 - After handling a blocked task, call `task_unblock` with a short note.
-- When a task finishes, verify before you report success: the exit code, the test output in
-  `task_log`, and the artifacts. Report what the evidence shows, not what the agent claimed.
+- When a task finishes, verify before you report success: `result.report`, the exit code, the
+  test output in `task_log`, and the artifacts. Report what the evidence shows, not what the agent
+  claimed. A report starting with `Status: blocked` is a blocked task, even with exit code 0.
 
 **Machines**
 - `workers` tells you who is online. If nobody is, say "the machines are off". You can still

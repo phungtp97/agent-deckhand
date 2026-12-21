@@ -72,7 +72,7 @@ def cmd_init(a: argparse.Namespace) -> int:
         "worker_secret_file": sec_path,
         "next": [
             "deckhand hub token add --name muse --repos <personal repos>",
-            "copy the worker secret to each Mac (scp), then: deckhand connect --url ws://<hub>:8700/worker",
+            "deckhand hub setup-link   (add workers and coordinator tokens from a web page)",
             f"tailscale funnel --bg --set-path /mcp http://127.0.0.1:{cfg.public_mcp_port}/mcp" if cfg.public_mcp else "",
             "deckhand hub start",
         ],
@@ -106,7 +106,7 @@ def cmd_start(a: argparse.Namespace) -> int:
 
     secret = cfg.worker_secret()
     bot = None
-    hub = Hub(cfg, secret)
+    hub = Hub(cfg, secret, config_path=a.config, restart=lambda: os.kill(os.getpid(), signal.SIGTERM))
     d = cfg.discord or {}
     if d.get("enabled"):
         from hub.discord import DiscordHubBot
@@ -137,6 +137,19 @@ def cmd_start(a: argparse.Namespace) -> int:
         hub.shutdown()
 
     asyncio.run(main())
+    return 0
+
+
+def cmd_setup_link(a: argparse.Namespace) -> int:
+    from hub.setup import make_setup_link
+    from hub.store import Store
+
+    cfg = HubConfig.load(a.config)
+    if not cfg.enabled:
+        print(f"hub is disabled in {a.config}; run `deckhand hub init` first", file=sys.stderr)
+        return 2
+    link = make_setup_link(Store(os.path.join(cfg.data_dir, "hub.sqlite3")), cfg, a.host or "")
+    print(f"Open on a device in your tailnet (one use, valid 10 minutes):\n\n  {link['url']}\n")
     return 0
 
 
@@ -204,6 +217,9 @@ def add_parser(sub) -> None:
     t.set_defaults(func=cmd_token)
     s = hs.add_parser("start", help="Run the hub in the foreground (systemd/launchd run this)")
     s.set_defaults(func=cmd_start)
+    sl = hs.add_parser("setup-link", help="Print a one-time link to the setup page (add workers and coordinators)")
+    sl.add_argument("--host", help="Host name to put in the link (default: this machine's tailnet name)")
+    sl.set_defaults(func=cmd_setup_link)
     st = hs.add_parser("status", help="Workers, active and blocked tasks")
     st.set_defaults(func=cmd_status)
     lt = hs.add_parser("latency", help="Per-step latency (Discord ack, coordinator pickup/reply, task start/total)")

@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hub setup</title>
+<style>
+:root {
+  --bg: #f6f7f9; --card: #ffffff; --text: #1b1f24; --muted: #5d6673; --line: #dde1e6;
+  --accent: #2f6fde; --accent-text: #ffffff; --ok: #1f8a4c; --warn: #a86a00; --bad: #c23b3b;
+  --code: #eef1f4;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111417; --card: #1a1e23; --text: #e6e9ed; --muted: #98a2ae; --line: #2b3138;
+    --accent: #5b8ef0; --accent-text: #0b0d10; --ok: #4cc27e; --warn: #e0a640; --bad: #ef6b6b; --code: #0f1215;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #111417; --card: #1a1e23; --text: #e6e9ed; --muted: #98a2ae; --line: #2b3138;
+  --accent: #5b8ef0; --accent-text: #0b0d10; --ok: #4cc27e; --warn: #e0a640; --bad: #ef6b6b; --code: #0f1215;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 20px 16px 60px; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+h2 { font-size: 17px; margin: 0 0 10px; }
+.sub { color: var(--muted); margin: 0 0 18px; font-size: 14px; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin: 0 0 16px; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.item { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; justify-content: space-between; padding: 10px 0; border-top: 1px solid var(--line); }
+.item:first-child { border-top: 0; }
+.name { font-weight: 600; }
+.meta { color: var(--muted); font-size: 13px; }
+.badge { font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); white-space: nowrap; }
+.ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
+input[type=text], textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; }
+textarea { min-height: 120px; font: 12px/1.45 ui-monospace, Menlo, monospace; }
+button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+button.danger { color: var(--bad); }
+button:disabled { opacity: .5; cursor: default; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 10px; margin: 6px 0; white-space: pre-wrap; word-break: break-all; font: 12.5px/1.45 ui-monospace, Menlo, monospace; }
+.result { margin-top: 12px; padding: 12px; border: 1px dashed var(--accent); border-radius: 8px; }
+.checks { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.checks label { display: inline-flex; gap: 6px; align-items: center; margin: 0; color: var(--text); font-size: 14px; }
+.err { color: var(--bad); font-size: 14px; min-height: 1em; margin-top: 6px; }
+.hidden { display: none; }
+details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>🛠️ Hub setup</h1>
+  <p class="sub" id="hubline">Loading…</p>
+
+  <section>
+    <h2>🖥️ Workers</h2>
+    <div id="workers"></div>
+    <details style="margin-top:10px" id="shared-box">
+      <summary>Shared secret</summary>
+      <p class="meta" id="shared-text"></p>
+      <button id="shared-btn"></button>
+    </details>
+  </section>
+
+  <section>
+    <h2>➕ Add a worker</h2>
+    <p class="meta">Makes a one-time join code (15 minutes). Run the command it gives on the new machine; Tailscale must be up there.</p>
+    <label for="wid">Worker id</label>
+    <input type="text" id="wid" placeholder="mac-c" autocomplete="off">
+    <label>Repos this worker may use</label>
+    <div class="checks">
+      <label><input type="radio" name="scope" value="allow" checked> Only these repos (safer)</label>
+      <label><input type="radio" name="scope" value="root"> Every repo in a folder</label>
+    </div>
+    <input type="text" id="allow" placeholder="repo-a, repo-b" style="margin-top:6px" autocomplete="off">
+    <input type="text" id="root" class="hidden" placeholder="~/code" style="margin-top:6px" autocomplete="off">
+    <p class="meta">A machine that also holds work code: list personal repos only, never a folder that contains work repos.</p>
+    <div class="row" style="margin-top:8px"><button class="primary" id="join-btn">Make join code</button></div>
+    <div class="err" id="join-err"></div>
+    <div class="result hidden" id="join-out"></div>
+  </section>
+
+  <section>
+    <h2>🤖 Coordinators</h2>
+    <div id="tokens"></div>
+    <label for="tname">Name</label>
+    <input type="text" id="tname" value="muse" autocomplete="off">
+    <label>Repos it may reach (sensitive repos are never offered)</label>
+    <div class="checks" id="repo-checks"></div>
+    <input type="text" id="extra-repos" placeholder="other repos, comma-separated" style="margin-top:6px" autocomplete="off">
+    <div class="row" style="margin-top:8px"><button class="primary" id="token-btn">Create token</button></div>
+    <div class="err" id="token-err"></div>
+    <div class="result hidden" id="token-out"></div>
+  </section>
+
+  <section>
+    <h2>🩺 Hub</h2>
+    <div id="hubinfo" class="meta"></div>
+    <div class="row" style="margin-top:10px">
+      <button id="funnel-btn">Check Funnel</button>
+      <button id="upcheck-btn">Check for updates</button>
+      <button id="update-btn">Update and restart</button>
+    </div>
+    <div class="err" id="hub-err"></div>
+    <div id="hub-out"></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, attrs = {}, ...kids) => {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") n.className = v; else if (k.startsWith("on")) n.addEventListener(k.slice(2), v); else n.setAttribute(k, v);
+  }
+  for (const k of kids) n.append(k instanceof Node ? k : document.createTextNode(String(k ?? "")));
+  return n;
+};
+async function api(path, body) {
+  const opt = body === undefined ? { headers: {} } : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+  opt.headers["X-Deckhand"] = "1";
+  opt.credentials = "same-origin";
+  const r = await fetch(path, opt);
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401) { location.reload(); throw new Error("session expired"); }
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+function copyBlock(text, label) {
+  const pre = el("pre", {}, text);
+  const btn = el("button", { onclick: async () => {
+    try { await navigator.clipboard.writeText(text); btn.textContent = "Copied ✓"; } catch { btn.textContent = "Select and copy"; }
+    setTimeout(() => (btn.textContent = "Copy"), 1500);
+  } }, "Copy");
+  return el("div", {}, el("div", { class: "row" }, el("span", { class: "meta" }, label), btn), pre);
+}
+const ago = (t) => { if (!t) return "never"; const s = Date.now() / 1000 - t; return s < 90 ? "just now" : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} d ago`; };
+let state = null;
+
+async function load() {
+  state = await api("/api/setup/state");
+  const h = state.hub;
+  $("hubline").textContent = `${h.dns_name || h.bind} · ${h.profile} · ${h.version}`;
+  $("hubinfo").replaceChildren(
+    el("div", {}, `MCP for coordinators: ${h.mcp_url}`),
+    el("div", {}, `Discord bot: ${h.discord ? "on" : "off"} · public /mcp: ${h.public_mcp ? "on (Funnel)" : "off"}`),
+  );
+  const ws = $("workers");
+  ws.replaceChildren();
+  if (!state.workers.length) ws.append(el("p", { class: "meta" }, "No worker has connected yet."));
+  for (const w of state.workers) {
+    const authCls = w.auth === "own key" ? "ok" : w.auth === "revoked" ? "bad" : "warn";
+    const repos = Array.isArray(w.repos) ? w.repos.map((r) => (typeof r === "object" ? r.name : r)).join(", ") : (w.repos || "");
+    const revoke = el("button", { class: "danger", onclick: async () => {
+      if (!confirm(`Revoke ${w.worker_id}? It is disconnected now and cannot reconnect until it joins again.`)) return;
+      try { await api("/api/setup/revoke", { worker_id: w.worker_id }); load(); } catch (e) { alert(e.message); }
+    } }, "Revoke");
+    if (w.auth === "revoked") revoke.disabled = true;
+    ws.append(el("div", { class: "item" },
+      el("div", {},
+        el("div", {}, el("span", { class: "name" }, `${w.online ? "🟢" : "⚪"} ${w.worker_id}`), " ",
+          el("span", { class: `badge ${authCls}` }, w.auth)),
+        el("div", { class: "meta" }, `${w.hostname || ""} · ${w.version || "?"} · seen ${ago(w.last_seen)}${repos ? " · " + repos : ""}`)),
+      revoke));
+  }
+  const onShared = state.workers.filter((w) => w.auth === "shared secret").map((w) => w.worker_id);
+  $("shared-text").textContent = h.allow_shared_secret
+    ? `Workers without their own key may still use worker.secret. ${onShared.length ? "Still on it: " + onShared.join(", ") + ". Join them again first." : "No worker uses it any more: you can turn it off."}`
+    : "Turned off: only workers that joined with a code can connect.";
+  $("shared-btn").textContent = h.allow_shared_secret ? "Turn the shared secret off" : "Allow the shared secret again";
+  $("shared-btn").className = h.allow_shared_secret ? "danger" : "";
+  if (h.allow_shared_secret && onShared.length) $("shared-box").open = true;
+
+  const tk = $("tokens");
+  tk.replaceChildren();
+  if (!state.tokens.length) tk.append(el("p", { class: "meta" }, "No coordinator token yet."));
+  for (const t of state.tokens) {
+    tk.append(el("div", { class: "item" },
+      el("div", {}, el("div", { class: "name" }, `🔑 ${t.name}`), el("div", { class: "meta" }, `repos: ${t.repos.join(", ")}`)),
+      el("button", { class: "danger", onclick: async () => {
+        if (!confirm(`Revoke the token '${t.name}'? The coordinator using it gets 401 from now on.`)) return;
+        try { await api("/api/setup/token_remove", { name: t.name }); load(); } catch (e) { alert(e.message); }
+      } }, "Revoke")));
+  }
+  const rc = $("repo-checks");
+  rc.replaceChildren();
+  for (const r of state.repos) {
+    const box = el("input", { type: "checkbox", value: r.name });
+    if (r.sensitive) box.disabled = true;
+    rc.append(el("label", {}, box, r.sensitive ? `🔒 ${r.name}` : r.name));
+  }
+  if (!state.repos.length) rc.append(el("span", { class: "meta" }, "No repos reported by workers yet: type them below."));
+}
+
+document.querySelectorAll("input[name=scope]").forEach((r) => r.addEventListener("change", () => {
+  const root = document.querySelector("input[name=scope]:checked").value === "root";
+  $("root").classList.toggle("hidden", !root);
+  $("allow").classList.toggle("hidden", root);
+}));
+
+$("join-btn").addEventListener("click", async () => {
+  $("join-err").textContent = "";
+  const root = document.querySelector("input[name=scope]:checked").value === "root";
+  const body = { worker_id: $("wid").value.trim(), allow: root ? [] : $("allow").value.split(",").map((s) => s.trim()).filter(Boolean), root: root ? $("root").value.trim() : "" };
+  try {
+    const j = await api("/api/setup/join", body);
+    const out = $("join-out");
+    const until = new Date(j.expires_at * 1000).toLocaleTimeString();
+    out.replaceChildren(
+      el("p", {}, `Join code for `, el("b", {}, j.worker_id), ` · one use · valid until ${until}`),
+      j.replaces ? el("p", { class: "warn" }, `⚠️ ${j.worker_id} exists: joining gives it a new key and the old process is disconnected.`) : "",
+      copyBlock(j.command, "New machine (clones deckhand, then joins):"),
+      copyBlock(j.command_existing, "Machine that already has deckhand:"),
+      el("p", { class: "meta" }, "It saves the worker's own key, installs the service (launchd/systemd) and connects. This page shows it as soon as it is online."),
+    );
+    out.classList.remove("hidden");
+    const t0 = Date.now();
+    const poll = setInterval(async () => { await load().catch(() => {}); if (Date.now() - t0 > 15 * 60e3) clearInterval(poll); }, 5000);
+  } catch (e) { $("join-err").textContent = e.message; }
+});
+
+$("token-btn").addEventListener("click", async () => {
+  $("token-err").textContent = "";
+  const repos = [...document.querySelectorAll("#repo-checks input:checked")].map((b) => b.value)
+    .concat($("extra-repos").value.split(",").map((s) => s.trim()).filter(Boolean));
+  try {
+    const t = await api("/api/setup/token", { name: $("tname").value.trim(), repos });
+    const out = $("token-out");
+    out.replaceChildren(
+      el("p", {}, "🔑 Shown once. Put it straight into the coordinator's secret vault; never paste it in Discord or a chat."),
+      copyBlock(t.token, "Token (Authorization: Bearer …)"),
+      copyBlock(t.mcp_url, "MCP server URL"),
+      copyBlock(t.prompt, "Coordinator instructions (paste as its prompt)"),
+      copyBlock(t.hook, "Wake-up hook, every 5 s (exit 0 → start a session with inbox_next)"),
+      el("p", {}, el("a", { href: "/setup/coordinator-poll.py" }, "⬇️ coordinator-poll.py"), el("span", { class: "meta" }, " (stdlib Python, give it to the coordinator)")),
+    );
+    out.classList.remove("hidden");
+    load();
+  } catch (e) { $("token-err").textContent = e.message; }
+});
+
+$("shared-btn").addEventListener("click", async () => {
+  const off = state.hub.allow_shared_secret;
+  if (off && !confirm("Turn the shared secret off? Workers that have not joined with a code are refused from their next connection.")) return;
+  try { await api("/api/setup/shared", { allow: !off }); load(); } catch (e) { alert(e.message); }
+});
+
+async function hubCall(body, path, render) {
+  $("hub-err").textContent = "";
+  $("hub-out").replaceChildren(el("p", { class: "meta" }, "Working…"));
+  try { render(await api(path, body)); } catch (e) { $("hub-out").replaceChildren(); $("hub-err").textContent = e.message; }
+}
+$("funnel-btn").addEventListener("click", () => hubCall({}, "/api/setup/funnel", (f) => {
+  const verdict = !f.ok ? el("p", { class: "warn" }, "Could not read the Funnel state (the hub may need `sudo tailscale set --operator=$USER`).")
+    : f.only_mcp ? el("p", { class: "ok" }, "✅ Funnel publishes /mcp only.")
+    : f.paths.length ? el("p", { class: "bad" }, `❌ Funnel publishes more than /mcp: ${f.paths.join(", ")}`)
+    : el("p", { class: "warn" }, "Funnel is off: coordinators outside the tailnet cannot reach /mcp.");
+  $("hub-out").replaceChildren(verdict, el("pre", {}, f.text || ""));
+}));
+$("upcheck-btn").addEventListener("click", () => hubCall({ check: true }, "/api/setup/update", (c) => {
+  $("hub-out").replaceChildren(el("pre", {}, JSON.stringify(c, null, 2)));
+}));
+$("update-btn").addEventListener("click", () => {
+  if (!confirm("Pull the hub's new code and restart it? Running tasks keep going on the workers.")) return;
+  hubCall({}, "/api/setup/update", (r) => {
+    $("hub-out").replaceChildren(el("pre", {}, JSON.stringify(r, null, 2)),
+      r.restarting ? el("p", { class: "meta" }, "Restarting… reload this page in a few seconds.") : "");
+  });
+});
+
+load().catch((e) => { $("hubline").textContent = e.message; });
+</script>
+</body>
+</html>

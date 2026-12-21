@@ -88,6 +88,20 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS worker_keys (
+    worker_id  TEXT PRIMARY KEY,
+    secret     TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    revoked_at REAL
+);
+CREATE TABLE IF NOT EXISTS onetime (
+    sha        TEXT PRIMARY KEY,
+    kind       TEXT NOT NULL,
+    data       TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    used_at    REAL
+);
 """
 
 TERMINAL = ("succeeded", "failed", "cancelled", "blocked_quota")
@@ -178,6 +192,44 @@ class Store:
 
     def meta_del(self, key: str) -> None:
         self.x("DELETE FROM meta WHERE key=?", (key,))
+
+    # ---- one-time codes (setup links, join codes) and setup sessions ---------------------------
+    def onetime_add(self, sha: str, kind: str, ttl_s: float, data: dict[str, Any] | None = None) -> float:
+        now = time.time()
+        self.x("DELETE FROM onetime WHERE expires_at < ?", (now - 86400,))
+        self.x("INSERT INTO onetime(sha,kind,data,created_at,expires_at) VALUES(?,?,?,?,?)",
+               (sha, kind, json.dumps(data or {}), now, now + ttl_s))
+        return now + ttl_s
+
+    def onetime_use(self, sha: str, kind: str) -> dict[str, Any] | None:
+        """Consume a code: returns its data once, None when unknown, used, expired or of another kind."""
+        with self._lock:
+            now = time.time()
+            n = self.db.execute("UPDATE onetime SET used_at=? WHERE sha=? AND kind=? AND used_at IS NULL AND expires_at>=?",
+                                (now, sha, kind, now)).rowcount
+            if not n:
+                return None
+            r = self.db.execute("SELECT data FROM onetime WHERE sha=?", (sha,)).fetchone()
+        return json.loads(r["data"]) if r else {}
+
+    def onetime_valid(self, sha: str, kind: str) -> dict[str, Any] | None:
+        """A reusable code (a setup session) that has not expired; None otherwise."""
+        r = self.one("SELECT data FROM onetime WHERE sha=? AND kind=? AND used_at IS NULL AND expires_at>=?", (sha, kind, time.time()))
+        return json.loads(r["data"]) if r else None
+
+    # ---- per-worker keys ---------------------------------------------------------------------
+    def worker_key(self, wid: str) -> dict[str, Any] | None:
+        return self.one("SELECT * FROM worker_keys WHERE worker_id=?", (wid,))
+
+    def worker_key_set(self, wid: str, secret: str) -> None:
+        self.x("INSERT INTO worker_keys(worker_id,secret,created_at,revoked_at) VALUES(?,?,?,NULL) "
+               "ON CONFLICT(worker_id) DO UPDATE SET secret=excluded.secret, created_at=excluded.created_at, revoked_at=NULL",
+               (wid, secret, time.time()))
+
+    def worker_key_revoke(self, wid: str) -> bool:
+        with self._lock:
+            return self.db.execute("UPDATE worker_keys SET revoked_at=? WHERE worker_id=? AND revoked_at IS NULL",
+                                   (time.time(), wid)).rowcount > 0
 
     # ---- workers -----------------------------------------------------------------------------
     def worker(self, wid: str) -> dict[str, Any] | None:
