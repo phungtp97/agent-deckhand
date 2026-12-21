@@ -376,8 +376,10 @@ class HubState:
         if not fits:
             if allow_none:
                 return None
-            detail = "; ".join(reasons) if reasons else "none"
-            raise NoWorker(f"no online worker can take this task. Online: {self._online_list(online)}. Why not: {detail}")
+            if not online:
+                raise NoWorker("no worker is online (all machines are off or `deckhand connect` isn't running)")
+            raise NoWorker(f"no online worker can take this task. Online: {self._online_list(online)}. "
+                           f"Why not: {'; '.join(reasons)}")
 
         def load(w: dict[str, Any]) -> tuple[int, float]:
             busy = self.store.one(

@@ -68,7 +68,8 @@ that lets `tag:hub` reach `tag:worker`, the hub cannot open connections to the M
      WORKER_SECRET_FILE=~/.config/deckhand/worker.secret ./deckhand connect \
        --url ws://<vm tailnet name>:8700/worker --worker-id mac-b --repos-root ~/code
      ```
-   - Run it under launchd like the hub (see [INSTALL-WORKER.md](INSTALL-WORKER.md)).
+   - To keep it running (launchd on macOS, systemd --user on Linux; copies the secret if missing):
+     `scripts/worker-install.sh --hub <vm tailnet name> --worker-id mac-b --allow-repo <repo>` (or `--repos-root ~/code`). Log: `~/.local/share/remote-worker/worker.log`.
    - `--repos-root` makes every repo under that folder available (open workspace). Use `--allow-repo` for a strict list instead.
 7. **Discord.** Use a bot of its own, with the Message Content intent enabled. Mention it in the channel: `@bot workers`.
 8. **Muse.**
