@@ -658,8 +658,9 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         link = make_setup_link(self.hub.store, self.cfg, "127.0.0.1")
         path = "/setup?" + link["url"].split("/setup?", 1)[1]
         st, hdr, _ = await asyncio.to_thread(call, "GET", path)
-        self.assertEqual(st, 303)
+        self.assertEqual(st, 200)  # the page itself, no redirect (cookies survive a link opened from another app)
         cookie = hdr["Set-Cookie"].split(";")[0]
+        self.assertIn("SameSite=Lax", hdr["Set-Cookie"])
         self.assertIn("HttpOnly", hdr["Set-Cookie"])
         self.assertEqual((await asyncio.to_thread(call, "GET", path))[0], 403)  # one use
         self.assertEqual((await asyncio.to_thread(call, "GET", "/setup", None, cookie))[0], 200)

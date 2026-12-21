@@ -245,13 +245,11 @@ class Hub:
                     sess = hub.setup.open_session(link)
                     if not sess:
                         return self._html(403, SETUP_LOCKED.format(msg="This link was already used or has expired.").encode())
-                    self.send_response(303)
-                    self.send_header("Location", "/setup")
-                    self.send_header("Set-Cookie", f"{COOKIE}={sess}; Max-Age={SESSION_TTL_S}; Path=/; HttpOnly; SameSite=Strict")
-                    self.send_header("Content-Length", "0")
-                    self.send_header("Referrer-Policy", "no-referrer")
-                    self.end_headers()
-                    return
+                    # Serve the page right here (no redirect): a link clicked in another app is a
+                    # cross-site navigation, and browsers drop SameSite cookies on its redirect.
+                    with open(SETUP_HTML, "rb") as f:
+                        return self._html(200, f.read(), {
+                            "Set-Cookie": f"{COOKIE}={sess}; Max-Age={SESSION_TTL_S}; Path=/; HttpOnly; SameSite=Lax"})
                 if not hub.setup.session_ok(self.headers.get("Cookie", "")):
                     return self._html(401, SETUP_LOCKED.format(msg="You need a fresh setup link.").encode())
                 if u.path == "/setup/coordinator-poll.py":

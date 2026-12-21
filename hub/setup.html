@@ -270,6 +270,7 @@ $("update-btn").addEventListener("click", () => {
   });
 });
 
+if (location.search.includes("t=")) history.replaceState(null, "", "/setup");  // the one-time code is spent: drop it from the address bar
 load().catch((e) => { $("hubline").textContent = e.message; });
 </script>
 </body>
