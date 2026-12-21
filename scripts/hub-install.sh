@@ -25,6 +25,17 @@ if [ "$PROFILE" = personal ] && ! command -v tailscale >/dev/null; then
   echo "Tailscale is required for the personal profile: https://tailscale.com/download, then 'sudo tailscale up'"; exit 1
 fi
 
+# 0. Debian/Ubuntu ship python3 without venv/pip; tzdata is needed for schedule timezones
+if command -v apt-get >/dev/null 2>&1; then
+  need=()
+  python3 -c "import ensurepip" 2>/dev/null || need+=("python3-venv")
+  [ -d /usr/share/zoneinfo ] || need+=("tzdata")
+  command -v git >/dev/null || need+=("git")
+  if [ ${#need[@]} -gt 0 ]; then
+    log "apt installing: ${need[*]}"; sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends "${need[@]}"
+  fi
+fi
+
 # 1. venv + Python deps
 if [ ! -x "$HERE/.venv/bin/python" ]; then
   log "creating .venv"; python3 -m venv "$HERE/.venv"
