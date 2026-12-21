@@ -325,6 +325,26 @@ class BotUnit(unittest.TestCase):
         m.call("reply", {"text": "ok", "inbox_id": nxt["inbox_id"], "summary": ""}, ALL)
         self.assertIsNone(self.state.store.context_get("C1"))
 
+    def test_coordinator_run_gets_progress_under_the_message(self):
+        online(self.state, "w1")
+        m = HubMcp(self.state, self.bot)
+        self.state.store.meta_set("coordinator_last_poll", str(time.time()))
+        self.bot.handle_message({**self.msg("write read.me then report"), "id": "M7"})
+        m.call("inbox_next", {}, ALL)
+        n = len(self.rest.sent)
+        r = json.loads(m.call("run", {"repo": "demo", "prompt": "x"}, ALL)["content"][0]["text"])
+        t = self.state.store.task(r["task_id"])
+        self.assertEqual(t["origin"]["message_id"], "M7")
+        self.bot.task_update("task.created", r["task_id"])
+        new = self.rest.sent[n:]
+        self.assertTrue(new, "a progress message is posted for a coordinator run")
+        self.assertEqual(new[0][1]["message_reference"]["message_id"], "M7")
+        # worker tool calls from the coordinator stay quiet
+        tc = self.state.submit("tool.call", {"name": "repo_read", "arguments": {}}, ALL, origin={"via": "mcp", "by": "muse"})
+        k = len(self.rest.sent)
+        self.bot.task_update("task.created", tc["task_id"])
+        self.assertEqual(len(self.rest.sent), k)
+
     def test_inbox_reactions(self):
         import asyncio as aio
 

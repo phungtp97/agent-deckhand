@@ -463,7 +463,8 @@ class DiscordHubBot(Notifier):
         terminal = t["status"] in ("succeeded", "failed", "cancelled")
         if event == "task.blocked":
             self.post(f"⚠️ Task `{tid}` ({t['repo'] or t['kind']}) needs attention: {t['blocked_reason']}", ch)
-        if o.get("via") != "discord" and not (o.get("via") == "schedule" and terminal):
+        shown = o.get("via") == "discord" or (o.get("via") == "mcp" and t["kind"] == "agent.run")  # coordinator runs too
+        if not shown and not (o.get("via") == "schedule" and terminal):
             return
         msg_id = o.get("status_message_id")
         if not msg_id:

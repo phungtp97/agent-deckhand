@@ -89,6 +89,8 @@ HUB_TOOLS: list[dict[str, Any]] = [
                 "mode": {"type": "string", "enum": ["auto", "edits", "ask"], "default": "auto",
                          "description": "auto: safe commands run, risky ones ask the human in Discord; edits: only file edits run on their own; ask: every step asks."},
                 "queue": {"type": "boolean", "default": False, "description": "Wait for a fitting worker instead of failing now."},
+                "inbox_id": {"type": "integer", "description": "The message this task answers. The bot posts live progress and the "
+                             "report under it. Default: the message you took last."},
                 **_WID,
             },
             "required": ["repo", "prompt"],
@@ -263,6 +265,7 @@ class HubMcp:
             row = st.inbox_claim(p.name, hub.cfg.inbox_lease_s)
             if not row:
                 return {"empty": True}
+            st.meta_set(f"handling:{p.name}", json.dumps({"inbox_id": row["id"], "at": time.time()}))
             if not row.get("claimed_before"):
                 try:
                     self.notifier.claimed(row)
@@ -326,7 +329,7 @@ class HubMcp:
         if name == "run":
             params = {k: a[k] for k in ("repo", "prompt", "agent", "branch", "model", "timeout_s", "mode") if a.get(k) is not None}
             params.setdefault("agent", "agy")
-            t = hub.submit("agent.run", params, p, a.get("worker_id"), origin={"via": "mcp", "by": p.name}, queue=bool(a.get("queue")))
+            t = hub.submit("agent.run", params, p, a.get("worker_id"), origin=self._origin(p, a.get("inbox_id")), queue=bool(a.get("queue")))
             return {"task_id": t["task_id"], "worker_id": t["worker_id"], "status": t["status"], "poll_tool": "task_status"}
         if name == "delegate":
             return self._worker_tool(str(a["tool"]), dict(a.get("arguments") or {}), a.get("worker_id"), p)
@@ -372,13 +375,30 @@ class HubMcp:
             return self._worker_tool(name, args, wid, p)
         raise KeyError(f"tool '{name}'")
 
+    def _origin(self, p: Principal, inbox_id: Any = None) -> dict[str, Any]:
+        """Where the bot posts a coordinator-started agent run: under the message being handled
+        (the inbox_id given, else the one this coordinator took last, within the lease)."""
+        o: dict[str, Any] = {"via": "mcp", "by": p.name}
+        st = self.hub.store
+        if inbox_id is None:
+            try:
+                h = json.loads(st.meta_get(f"handling:{p.name}", "") or "{}")
+            except ValueError:
+                h = {}
+            if h and time.time() - float(h.get("at", 0)) < self.hub.cfg.inbox_lease_s:
+                inbox_id = h.get("inbox_id")
+        row = st.inbox_get(int(inbox_id)) if inbox_id is not None else None
+        if row and row.get("source") == "discord":
+            o.update(channel_id=row.get("channel_id") or "", message_id=row.get("message_id") or "", inbox_id=row["id"])
+        return o
+
     def _worker_tool(self, tool: str, args: dict[str, Any], wid: str | None, p: Principal) -> Any:
         if tool not in WORKER_TOOL_NAMES:
             raise KeyError(f"worker tool '{tool}'")
         if tool == "delegate_agent":
             params = {k: args[k] for k in ("repo", "prompt", "agent", "branch", "model", "timeout_s", "mode") if args.get(k) is not None}
             params.setdefault("agent", "agy")
-            t = self.hub.submit("agent.run", params, p, wid, origin={"via": "mcp", "by": p.name})
+            t = self.hub.submit("agent.run", params, p, wid, origin=self._origin(p, args.get("inbox_id")))
             return {"task_id": t["task_id"], "worker_id": t["worker_id"], "status": t["status"], "poll_tool": "task_status"}
         t = self.hub.submit("tool.call", {"name": tool, "arguments": args}, p, wid, origin={"via": "mcp", "by": p.name})
         return self.wait(t["task_id"], self.hub.cfg.sync_wait_s)
