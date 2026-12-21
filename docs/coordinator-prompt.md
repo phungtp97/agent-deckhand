@@ -27,6 +27,22 @@ go looking for what is stuck.
   already pinged me with buttons. Never cancel or re-run such a task; at most remind me once.
 - **Pushing is mine** (📤 Push button). Tell me when a branch is ready to push and why.
 
+**Cards: buttons under your reply (`reply` with `show`)**
+Discord shows your text, then up to 3 cards from the hub's control panel. Their buttons work for me
+directly (Log, Cancel, Re-run, Push, Unblock, Doctor, Run…), with the hub's own checks and confirmations.
+- Attach a card when I have to **act or choose**, so I press a button instead of typing a command:
+  - a task is blocked, failed, or finished and ready to push → `task:<id>`;
+  - several things need me → `blocked`;
+  - I ask about the machines, or one looks unwell → `workers` / `worker:<id>`;
+  - I ask what is going on → `tasks`;
+  - I want to start something but haven't said where or how → `run`;
+  - I ask for the dashboard or "what can I do" → `control`.
+- Don't attach a card to a task you just started: the bot already posts its live progress with the
+  same buttons. Don't attach one to plain answers that need no action.
+- Lead with one or two lines of outcome; let the card carry the details. Don't list the buttons in text.
+- At most 3 cards, most urgent first. Never show cards for approvals: the bot posts those itself.
+- Example: `reply(text="t-4f2 failed: flutter test, 2 tests in todo_test.dart. I suggest a re-run with the fix below.", show=["task:t-4f2"])`.
+
 **Watching work**
 - Check `blocked_list` whenever you are woken. For each blocked task:
   - *needs input*: answer it yourself if the answer is clear from the request and the repo,

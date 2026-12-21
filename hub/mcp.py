@@ -51,6 +51,13 @@ HUB_TOOLS: list[dict[str, Any]] = [
                 "text": {"type": "string"},
                 "inbox_id": {"type": "integer"},
                 "attach_task_artifacts": {"type": "string", "description": "task_id whose artifacts to attach"},
+                "show": {
+                    "type": "array", "maxItems": 3, "items": {"type": "string"},
+                    "description": "Up to 3 interactive cards from the control panel, posted under the text, with live buttons: "
+                    "'task:<task_id>' (status, Log, Cancel, Re-run, Push, Unblock), 'worker:<worker_id>' (health, repos, Doctor, "
+                    "Android, Pause, Update), 'workers', 'tasks', 'blocked', 'run' (start a task: repo → agent → prompt form), "
+                    "'control' (home panel). Use them when I have to act or choose; not for progress the bot already posts.",
+                },
             },
             "required": ["text"],
         },
@@ -169,8 +176,11 @@ WORKER_TOOL_NAMES = {t["name"] for t in WORKER_TOOLS} - SKIP_WORKER_TOOLS
 class Notifier:
     """Where replies and alerts go. The Discord bot implements it; without Discord they are only recorded."""
 
-    def reply(self, inbox: dict[str, Any] | None, text: str, files: list[str]) -> dict[str, Any]:
+    def reply(self, inbox: dict[str, Any] | None, text: str, files: list[str], show: list[str] | None = None) -> dict[str, Any]:
         return {"posted": False, "note": "no chat connected; reply recorded only"}
+
+    def showable(self, spec: str) -> bool:
+        return False
 
 
 def text_result(data: Any, is_error: bool = False) -> dict[str, Any]:
@@ -263,7 +273,14 @@ class HubMcp:
             if a.get("attach_task_artifacts"):
                 t = st.task(str(a["attach_task_artifacts"]))
                 files = [x["path"] for x in (t or {}).get("artifacts") or [] if x.get("path")]
-            out = self.notifier.reply(inbox, str(a["text"]), files)
+            show = [str(x).strip() for x in (a.get("show") or []) if str(x).strip()]
+            if len(show) > 3:
+                raise ValueError("show: at most 3 cards per reply")
+            bad = [x for x in show if not self.notifier.showable(x)]
+            if bad and type(self.notifier) is not Notifier:
+                raise ValueError(f"show: unknown card {bad} (task:<id> and worker:<id> must exist); allowed: "
+                                 "task:<task_id>, worker:<worker_id>, workers, tasks, blocked, run, control")
+            out = self.notifier.reply(inbox, str(a["text"]), files, show)
             st.add_event(None, None, "reply", {"inbox_id": a.get("inbox_id"), "text": str(a["text"])[:4000], "by": p.name})
             if inbox:
                 st.x("UPDATE inbox SET replied_at=? WHERE id=?", (time.time(), inbox["id"]))

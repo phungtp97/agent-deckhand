@@ -195,7 +195,10 @@ class DiscordHubBot(Notifier):
         hub.listeners.append(self._on_hub_event)
 
     # ---- Notifier ----------------------------------------------------------------------------
-    def reply(self, inbox: dict[str, Any] | None, text: str, files: list[str]) -> dict[str, Any]:
+    def showable(self, spec: str) -> bool:
+        return self.panel.showable(spec) is not None
+
+    def reply(self, inbox: dict[str, Any] | None, text: str, files: list[str], show: list[str] | None = None) -> dict[str, Any]:
         ch = (inbox or {}).get("channel_id") or self.channel_id
         ref = (inbox or {}).get("message_id")
         sent = []
@@ -208,6 +211,11 @@ class DiscordHubBot(Notifier):
             last = i == len(parts) - 1
             r = self.rest.send_raw_payload(ch, payload, files=small if last and small else None, timeout_s=60.0)
             sent.append(str(r.get("id") or ""))
+        for spec in show or []:  # the panel's own views, each in its own message; clicks edit them in place
+            v = self.panel.showable(spec)
+            if v:
+                r = self.rest.send_raw_payload(ch, v, timeout_s=30.0)
+                sent.append(str(r.get("id") or ""))
         return {"posted": True, "message_ids": sent}
 
     def _post_alert(self, text: str, components: list[dict[str, Any]] | None = None) -> dict[str, Any]:

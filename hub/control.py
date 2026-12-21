@@ -380,6 +380,22 @@ class ControlPanel:
                          "description": str(t["blocked_reason"])[:100], "emoji": {"name": "⚠️"}})
         return view("\n".join(lines), [select("task", "🔎 Open a task…", opts), *rows(button("Refresh", "blocked", "🔄"), back())])
 
+    # ---- views a coordinator may attach to a reply (`reply(show=[...])`) ------------------
+    SHOWABLE = ("task:<task_id>", "worker:<worker_id>", "workers", "tasks", "blocked", "run", "control")
+
+    def showable(self, spec: str) -> dict[str, Any] | None:
+        """One of the panel's own views, by name. Unknown names give None: a coordinator can pick
+        a view, never define buttons or actions of its own."""
+        kind, _, arg = str(spec).strip().partition(":")
+        if kind == "task" and arg and self.hub.store.task(arg):
+            return self.task(arg)
+        if kind == "worker" and arg and self.hub.store.worker(arg):
+            return self.worker(arg)
+        if not arg:
+            return {"workers": self.workers, "tasks": self.tasks, "blocked": self.blocked,
+                    "run": self.run_start, "control": self.home}.get(kind, lambda: None)()
+        return None
+
     def hub_view(self, note: str = "") -> dict[str, Any]:
         from hub import selfupdate
 

@@ -147,11 +147,33 @@ async function api(path, body) {
   if (!r.ok) throw new Error(data.error || r.statusText);
   return data;
 }
+// The page is served over plain http on the tailnet, where browsers hide navigator.clipboard
+// (it needs https or localhost). Fall back to a selected textarea + execCommand("copy").
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* fall through */ }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed"; ta.style.top = "0"; ta.style.left = "0"; ta.style.opacity = "0";
+  document.body.append(ta);
+  ta.focus(); ta.select(); ta.setSelectionRange(0, text.length);
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}
 function copyBlock(text, label) {
   const pre = el("pre", {}, text);
   const btn = el("button", { onclick: async () => {
-    try { await navigator.clipboard.writeText(text); btn.textContent = "Copied ✓"; } catch { btn.textContent = "Select and copy"; }
-    setTimeout(() => (btn.textContent = "Copy"), 1500);
+    if (await copyText(text)) { btn.textContent = "Copied ✓"; }
+    else {  // last resort: select the text so the user can press Cmd/Ctrl+C
+      const r = document.createRange(); r.selectNodeContents(pre);
+      const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+      btn.textContent = "Selected: press ⌘C / Ctrl+C";
+    }
+    setTimeout(() => (btn.textContent = "Copy"), 2500);
   } }, "Copy");
   return el("div", {}, el("div", { class: "row" }, el("span", { class: "meta" }, label), btn), pre);
 }
@@ -280,11 +302,13 @@ $("token-btn").addEventListener("click", async () => {
     const t = await api("/api/setup/token", { name, repos });
     const out = $("token-out");
     const steps = (t.steps || []).map((st, i) => el("div", { style: "margin-top:14px" },
-      el("div", { class: "name" }, `${i + 2}. ${st.title}`),
+      el("div", { class: "name" }, st.optional ? `0. ${st.title} (optional)` : `${i + (t.steps[0].optional ? 1 : 2)}. ${st.title}`),
       el("p", { class: "meta", style: "margin:2px 0" }, st.note),
-      copyBlock(st.text, i === 3 ? "Type in Discord:" : "Send this message to the coordinator:")));
+      copyBlock(st.text, st.discord ? "Type in Discord:" : "Send this message to the coordinator:")));
+    const clean = steps.length && t.steps[0].optional ? [steps.shift()] : [];
     out.replaceChildren(
-      el("div", { class: "name" }, "1. Keep the token at hand"),
+      ...clean,
+      el("div", { class: "name", style: "margin-top:14px" }, "1. Keep the token at hand"),
       el("p", { class: "meta", style: "margin:2px 0" }, "Shown once. Don't paste it anywhere yet: the coordinator asks for it in the next step (Secure Entry / its secret vault). Never in a chat or Discord."),
       copyBlock(t.token, "Token"),
       ...steps,

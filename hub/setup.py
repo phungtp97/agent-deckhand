@@ -339,12 +339,21 @@ def poll_script_url() -> str:
     return f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}/{sha_}/scripts/coordinator-poll.py"
 
 
+CLEAN_MESSAGE = """Before we set things up again, clean out everything you have for deckhand, the deckhand hub or Discord. Nothing else.
+1. List first: hooks, scheduled jobs and background processes (for example monitor.py, watchdog, mention-watch, side-chat workers, coordinator-poll.py); MCP servers whose URL contains "deckhand", "/mcp" on a *.ts.net host, or that you added for my Macs; vault secrets for those hosts; Discord bot tokens or files (for example ~/.config/muse-discord/); downloaded deckhand scripts; and saved instructions about deckhand, the hub or Discord.
+2. Stop and delete all of them. Do not touch anything unrelated to deckhand or Discord.
+3. Show me what you removed, then confirm nothing from that list is still running or stored, and that you hold no Discord token."""
+
+
 def coordinator_steps(mcp_url: str, script_url: str) -> list[dict[str, str]]:
     """Messages to send to an agent-style coordinator (Muse or similar), in order, with this hub's URL filled in."""
     host = re.sub(r"^https?://", "", mcp_url).split("/")[0]
     fetch = (f"Download {script_url} to ~/deckhand/coordinator-poll.py. It is stdlib Python; read it before using it."
              if script_url else "I will give you coordinator-poll.py (download it from this page). Save it as ~/deckhand/coordinator-poll.py and read it before using it.")
     return [
+        {"title": "Start clean", "optional": "1",
+         "note": "Only if this coordinator was set up for deckhand or Discord before. It removes that setup and nothing else.",
+         "text": CLEAN_MESSAGE},
         {"title": "Connect to the hub", "note": "When it opens Secure Entry, paste the token above there, never in the chat. Allow the host once (\"Always allow\"). Done when it lists your workers.",
          "text": f"Add a remote MCP server:\n- URL: {mcp_url}\n- Auth: header \"Authorization: Bearer <token>\". Ask me for the token through Secure Entry "
                  f"and store it in the vault for host {host} only. Never show it in chat.\nThen call the tools \"workers\" and \"inbox_peek\" and show me the results."},
@@ -355,7 +364,7 @@ def coordinator_steps(mcp_url: str, script_url: str) -> list[dict[str, str]]:
          "text": f"Set up a wake-up hook:\n1. {fetch}\n2. Run it every 5 seconds with HUB_MCP_URL={mcp_url}. Do not set HUB_TOKEN: the vault adds the Authorization header.\n"
                  "3. Exit code 0 means work is waiting: start a session that follows my deckhand instructions, beginning with inbox_next. "
                  "Exit 1 means nothing to do. Exit 2 means the hub is unreachable: tell me once, don't loop."},
-        {"title": "Try it", "note": "The bot answers \"Got it (#id)\" at once; the coordinator replies under it, usually within a minute.",
+        {"title": "Try it", "discord": "1", "note": "The bot answers \"Got it (#id)\" at once; the coordinator replies under it, usually within a minute.",
          "text": "@bot which workers are online?"},
     ]
 

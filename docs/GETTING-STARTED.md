@@ -24,10 +24,39 @@ You invite the bot to your server in step 4, from the setup page (it builds the 
 
 ## 2. Tailscale on every machine
 
-1. Install Tailscale on the hub and on each worker, and log them into the same tailnet.
-2. On the hub: `sudo tailscale up --advertise-tags=tag:hub`.
-3. Access controls (Tailscale admin → Access controls): let workers reach the hub's ports 8700–8701, and you reach 8701. The rule set is in [HUB.md → Network](HUB.md#network).
-4. Only if you use an outside coordinator: enable **Funnel** for the tailnet in the admin console.
+Tailscale is the private network between your machines. The hub listens only on it, and workers dial the hub through it.
+
+1. **Create a tailnet.** Sign up at [tailscale.com](https://tailscale.com) (free plan is enough).
+2. **Admin console → DNS.** Check that **MagicDNS** is on, so machines reach each other by name (`deckhand-hub`). If you will use an outside coordinator, turn on **HTTPS Certificates** as well (Funnel needs it).
+3. **Admin console → Access controls.** Add these entries to the policy file, merging them with what is already there:
+   ```json
+   {
+     "tagOwners": { "tag:hub": ["autogroup:admin"] },
+     "acls": [
+       { "action": "accept", "src": ["autogroup:member"], "dst": ["tag:hub:8700,8701"] }
+     ],
+     "nodeAttrs": [
+       { "target": ["tag:hub"], "attr": ["funnel"] }
+     ]
+   }
+   ```
+   - `tagOwners` must be saved **before** step 4, or tagging the hub fails.
+   - The `acls` rule lets your machines reach the hub's worker port (8700) and setup page (8701). A brand-new tailnet allows everything by default; that works too, and you can tighten it later.
+   - `nodeAttrs` allows Funnel on the hub. Leave it out if you don't use an outside coordinator.
+4. **Hub machine** (Linux):
+   ```bash
+   curl -fsSL https://tailscale.com/install.sh | sh
+   sudo tailscale up --advertise-tags=tag:hub --hostname=deckhand-hub
+   ```
+   Open the login link it prints. A tagged machine doesn't expire, so the hub stays reachable. On a Mac hub, install the app instead and run the same `tailscale up` in its CLI.
+5. **Each worker and your own computer or phone:** install the [Tailscale app](https://tailscale.com/download) and log in with the same account. No tag needed.
+6. **Check** from a worker:
+   ```bash
+   tailscale ping deckhand-hub
+   ```
+   It must answer `pong`. After step 3, `curl http://deckhand-hub:8701/healthz` must answer `{"ok": true}`.
+
+Stricter setups (tagging workers, workers allowed only to 8700) are in [HUB.md → Network](HUB.md#network).
 
 ## 3. Install the hub
 
@@ -42,7 +71,10 @@ scripts/hub-install.sh personal --discord-channel <channel id> --discord-users <
 
 - It asks for the **bot token** once (input hidden) and installs a service (systemd, or launchd on macOS).
 - Changing Discord later: `./deckhand hub discord --token` (asks again, hidden), `./deckhand hub discord --channel <id> --users <id>`, then restart the hub.
-- Outside coordinator only: `sudo tailscale funnel --bg --set-path /mcp http://127.0.0.1:8702/mcp`.
+- Outside coordinator only: publish `/mcp` and nothing else:
+  ```bash
+  sudo tailscale funnel --bg --set-path /mcp http://127.0.0.1:8702/mcp
+  ```
 
 Everything else is done from the setup page.
 
@@ -100,7 +132,9 @@ Never give a coordinator on a free or consumer plan access to work or customer c
 | The setup link says "You need a fresh setup link" | Links work once. Run `./deckhand hub setup-link` again. |
 | The bot is online but ignores you | Message Content Intent is off, or your user id isn't in `--users`. The 💬 Discord section shows both. |
 | The bot doesn't come online | Wrong token: `./deckhand hub discord --token`, then restart the hub. |
-| A join command says it cannot reach the hub | Tailscale is off on that machine, or the access controls don't allow ports 8700–8701. |
+| A join command says it cannot reach the hub | Tailscale is off on that machine (`tailscale ping deckhand-hub`), or the access controls don't allow ports 8700–8701. |
+| `tailscale up --advertise-tags` fails | `tag:hub` isn't in `tagOwners` yet (step 2.3). |
+| The Funnel command fails | HTTPS Certificates or the `funnel` attribute for `tag:hub` is missing (step 2.2–2.3). |
 | A worker stays offline after joining | Its log: `~/.local/share/remote-worker/worker.log`. |
 | The coordinator gets 401 | Wrong token in its vault, or the vault doesn't add the header for the hub's host. Create a new one (Revoke, then Create). |
 | The coordinator works when you open it but never answers in Discord | Its wake-up hook (step 7.2.3) isn't running. |

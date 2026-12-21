@@ -256,6 +256,24 @@ class BotUnit(unittest.TestCase):
         return {"id": "M1", "channel_id": "C1", "guild_id": "G", "content": f"<@BOT> {text}",
                 "author": {"id": author, "username": "me"}, "mentions": [{"id": "BOT"}]}
 
+    def test_reply_with_cards(self):
+        online(self.state, "w1")
+        t = self.state.submit("agent.run", {"repo": "demo", "prompt": "x"}, ALL)
+        m = HubMcp(self.state, self.bot)
+        inbox = self.state.store.inbox_add("discord", "status?", channel_id="C1", message_id="M9")
+        r = m.call("reply", {"text": "t failed, see below", "inbox_id": inbox, "show": [f"task:{t['task_id']}", "workers"]}, ALL)
+        self.assertFalse(r.get("isError"), r)
+        texts = [p.get("content", "") for _, p, _ in self.rest.sent]
+        self.assertEqual(texts[0], "t failed, see below")
+        cids = [c["custom_id"] for _, p, _ in self.rest.sent[1:] for row in p.get("components", []) for c in row.get("components", [])
+                if c.get("custom_id")]
+        self.assertTrue(any(c.endswith(f"tlog:{t['task_id']}") for c in cids), cids)
+        self.assertTrue(any(":w:w1" in c for c in cids), cids)
+        n = len(self.rest.sent)
+        for bad in (["task:nope"], ["rm -rf"], ["a", "b", "c", "d"]):  # only the panel's own, existing views
+            self.assertTrue(m.call("reply", {"text": "x", "show": bad}, ALL).get("isError"), bad)
+        self.assertEqual(len(self.rest.sent), n)  # nothing posted for a refused reply
+
     def test_parse(self):
         self.assertEqual(parse_command("run demo codex 2h build the app"),
                          {"cmd": "run", "repo": "demo", "agent": "codex", "timeout_s": 7200, "prompt": "build the app"})
@@ -713,8 +731,8 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         tok = json.loads(raw)
         self.assertTrue(tok["token"].startswith("dhk_"))
         self.assertIn("inbox_next", tok["prompt"])
-        self.assertEqual([x["title"] for x in tok["steps"]][:3], ["Connect to the hub", "Give it its instructions", "Wake it up when there is work"])
-        self.assertIn(tok["mcp_url"], tok["steps"][0]["text"])
+        self.assertEqual([x["title"] for x in tok["steps"]][:4], ["Start clean", "Connect to the hub", "Give it its instructions", "Wake it up when there is work"])
+        self.assertIn(tok["mcp_url"], tok["steps"][1]["text"])
         self.assertNotIn(tok["token"], json.dumps(tok["steps"]))  # the token never goes into a chat message
         st, _, raw = await asyncio.to_thread(call, "GET", "/api/setup/state", None, cookie)
         self.assertFalse(json.loads(raw)["discord"]["token_set"])
