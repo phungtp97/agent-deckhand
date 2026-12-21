@@ -84,7 +84,8 @@ xfarm profile: run `scripts/hub-install.sh xfarm`. Everything stays on 127.0.0.1
 
 **Discord (mention the bot)**
 
-- `run <repo> [agy|codex|claude] [30m|2h] <prompt>`: starts now, without the coordinator. The bot answers with a live progress message. The optional time limit defaults to 30 minutes (up to 4 h); the 🚀 Run modal has the same field.
+- `run <repo> [agy|codex|claude] [auto|edits] [30m|2h] <prompt>`: starts now, without the coordinator. The bot answers with a live progress message. The optional time limit defaults to 30 minutes (up to 4 h); the 🚀 Run modal has the same field.
+- Agent mode: `auto` (default) uses each CLI's own auto-approval, so the agent can run commands it judges safe (`flutter create`, tests, builds): `agy --mode auto`, `claude --permission-mode auto`, `codex exec --full-auto` with network on in its workspace sandbox. `edits` only lets it change files. Put `DECKHAND_AGENT_MODE=edits` in a worker's environment to cap every run there (e.g. a machine that also holds work code). A run where the agent says a tool was refused for lack of permission counts as failed, not succeeded.
 - Reports: the agent is asked to write `.deckhand/out/REPORT.md` and to put deliverables (screenshots, APK, logs) in `.deckhand/out/`. That folder is emptied at the start of each run and kept out of git (`.git/info/exclude`). When the task ends, the worker uploads up to 10 files (100 MiB each) to the hub, and the bot posts **📝 Report** with the report text (or the last output lines when there is none) and the files attached; files over 10 MiB are linked on the hub instead. Workers never hold the Discord token.
 - 📤 **Push** (on a finished agent task, after a confirmation) pushes the task branch to the worker repo's `origin` with the worker's own git credentials: never `--force`, never a protected branch, no password prompt. The reply links to "open a PR/MR" on GitHub or GitLab.
 - `status [task]`, `cancel <task>`, `workers`, `blocked`, `digest`.

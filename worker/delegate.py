@@ -36,25 +36,42 @@ def detect_coding_agents() -> dict[str, str]:
     return found
 
 
-def build_agent_command(agent: str, bin_path: str, prompt: str, model: str | None = None) -> list[str]:
-    """Build non-interactive edit command for the selected coding agent CLI."""
+AGENT_MODES = ("auto", "edits")
+
+
+def agent_mode(requested: str | None = None) -> str:
+    """'auto': the CLI's own auto-approval (runs commands it judges safe). 'edits': file edits only.
+
+    DECKHAND_AGENT_MODE=edits on a worker caps every run there at 'edits'."""
+    cap = (os.environ.get("DECKHAND_AGENT_MODE") or "").strip().lower()
+    want = (requested or "").strip().lower() or "auto"
+    if want not in AGENT_MODES:
+        raise ValueError(f"unknown agent mode '{requested}' (allowed: {', '.join(AGENT_MODES)})")
+    return "edits" if cap == "edits" else want
+
+
+def build_agent_command(agent: str, bin_path: str, prompt: str, model: str | None = None, mode: str = "edits") -> list[str]:
+    """Build a non-interactive command for the selected coding agent CLI."""
     ag = (agent or "").strip().lower()
+    auto = mode == "auto"
     if ag == "agy":
         # agy's --print takes the prompt as its value; attach it with "=" so it
         # can't swallow the next flag or be read as one.
-        cmd = [bin_path, "--mode", "accept-edits"]
+        cmd = [bin_path, "--mode", "auto" if auto else "accept-edits"]
         if model:
             cmd.extend(["--model", model])
         cmd.append(f"--print={prompt}")
         return cmd
     if ag == "codex":
-        cmd = [bin_path, "exec", "--full-auto"]
+        cmd = [bin_path, "exec", "--full-auto"]  # workspace-write sandbox, approvals reviewed automatically
+        if auto:
+            cmd.extend(["-c", "sandbox_workspace_write.network_access=true"])  # package installs, builds
         if model:
             cmd.extend(["-m", model])
         cmd.append(prompt)
         return cmd
     if ag == "claude":
-        cmd = [bin_path, "-p", "--permission-mode", "acceptEdits"]
+        cmd = [bin_path, "-p", "--permission-mode", "auto" if auto else "acceptEdits"]
         if model:
             cmd.extend(["--model", model])
         cmd.append(prompt)

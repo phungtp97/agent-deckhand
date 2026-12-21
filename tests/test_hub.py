@@ -249,6 +249,7 @@ class BotUnit(unittest.TestCase):
         self.assertEqual(parse_command("run demo codex 2h build the app"),
                          {"cmd": "run", "repo": "demo", "agent": "codex", "timeout_s": 7200, "prompt": "build the app"})
         self.assertEqual(parse_command("run demo 45m fix it")["timeout_s"], 2700)
+        self.assertEqual(parse_command("run demo edits 45m fix it")["mode"], "edits")
         self.assertEqual(parse_command("run demo 45m")["cmd"], "error")
         self.assertEqual(parse_command("run demo codex fix it"), {"cmd": "run", "repo": "demo", "agent": "codex", "prompt": "fix it"})
         self.assertEqual(parse_command("run demo fix it")["agent"], "agy")
@@ -877,7 +878,7 @@ class WatchUnit(unittest.TestCase):
             self.watch_mod.psutil.sensors_battery = orig
 
     def test_sleep_and_thermal(self):
-        self.w.last_wall -= 1800  # wall clock moved 30 min, monotonic did not
+        self.w.last_wall -= 1830  # wall clock moved ~30 min, monotonic did not (margin for clock jitter)
         self.assertIn("asleep for 30 min", self.w._sleep()[0]["message"])
         self.assertEqual(self.w._sleep(), [])
 

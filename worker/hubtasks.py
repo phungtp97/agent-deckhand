@@ -24,7 +24,7 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import urlencode, urlparse
 
 from worker.android import _augmented_env, list_android_devices, resolve_android_sdk, resolve_flutter_bin
-from worker.delegate import ALLOWED_AGENTS, build_agent_command, detect_coding_agents
+from worker.delegate import ALLOWED_AGENTS, agent_mode, build_agent_command, detect_coding_agents
 from worker.executor import LocalTaskManager, RepoAllowlist
 from worker.guards import is_protected_branch, redact_secrets
 from worker.repo_ops import _ensure_writable_branch, _git_current_branch, _is_git_repo
@@ -172,9 +172,10 @@ class HubToolbox:
         if params.get("report", True):
             out_dir = _fresh_out_dir(repo_dir)
             prompt = f"{prompt}\n\n{REPORT_HINT}"
-        cmd = build_agent_command(agent, agents[agent], prompt, model=params.get("model"))
+        mode = agent_mode(params.get("mode"))
+        cmd = build_agent_command(agent, agents[agent], prompt, model=params.get("model"), mode=mode)
         timeout = max(60, min(4 * 3600, int(params.get("timeout_s", 1800))))
-        return {"agent": agent, "repo_dir": repo_dir, "branch": branch, "cmd": cmd, "timeout_s": timeout, "out_dir": out_dir,
+        return {"agent": agent, "repo_dir": repo_dir, "branch": branch, "cmd": cmd, "timeout_s": timeout, "out_dir": out_dir, "mode": mode,
                 "log": os.path.join(self.logs_dir, f"{tid}.log"), "rc": os.path.join(self.logs_dir, f"{tid}.rc")}
 
     async def run_agent(self, tid: str, params: dict[str, Any], emit: Callable[..., Awaitable[None]], sleep) -> dict[str, Any]:
@@ -256,12 +257,15 @@ class HubToolbox:
         from worker.watch import auth_problem
 
         auth = "" if (not timed_out and rc == 0) else auth_problem("\n".join(tail))
+        denied = permission_denied("\n".join(tail[-40:]))
         report, out_files = await _to_thread(_collect_out, spec["out_dir"], self.extra_secrets)
         return {
             "report": report,
             "out_files": out_files,
             "auth_problem": auth,
-            "ok": (not timed_out) and rc == 0,
+            "ok": (not timed_out) and rc == 0 and not denied,
+            "permission_denied": denied,
+            "mode": spec["mode"],
             "agent": spec["agent"],
             "branch": spec["branch"],
             "exit_code": -1 if timed_out else rc,
@@ -322,6 +326,22 @@ def upload_artifact(api_base: str, secret: str, wid: str, tid: str, path: str, t
         })
         with urllib.request.urlopen(req, timeout=timeout_s) as r:
             return json.loads(r.read().decode() or "{}")
+
+
+# ---- runs that "succeed" without doing anything ---------------------------------------------
+_DENIED_RE = re.compile(
+    r"auto-denied|headless mode cannot prompt|permission (?:was )?denied for (?:tool|command)|"
+    r"requires? (?:the )?[\"']?\w+[\"']? permission|no output produced",
+    re.I,
+)
+
+
+def permission_denied(output: str) -> str:
+    """The line where the agent says a tool was refused for lack of permission, or ''."""
+    for ln in output.splitlines():
+        if _DENIED_RE.search(ln):
+            return ln.strip()[:300]
+    return ""
 
 
 # ---- the agent's report and deliverables -----------------------------------------------------

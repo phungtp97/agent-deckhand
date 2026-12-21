@@ -1,6 +1,6 @@
 """The hub's Discord bot: always-on ingress, instant ack, direct `run`, live progress, alerts.
 
-* `@bot run <repo> [agy|codex|claude] [30m|2h] <prompt>` starts work directly (no coordinator).
+* `@bot run <repo> [agy|codex|claude] [auto|edits] [30m|2h] <prompt>` starts work directly (no coordinator).
 * `@bot status [task]`, `cancel <task>`, `workers`, `blocked`, `digest`, `help`.
 * `@bot control` posts the control panel (buttons; see hub/control.py).
 * `@bot update [check]` pulls the hub's new code (fast-forward only) and restarts the service.
@@ -34,7 +34,7 @@ LIVE_LINES = 8  # agent output lines shown in the progress message while a task 
 HELP = (
     "**deckhand hub**\n"
     "🎛️ `control`: control panel with buttons (workers, repos, doctor, tasks, hub, add worker)\n"
-    "`run <repo> [agy|codex|claude] [30m|2h] <prompt>`: start a coding agent now (default limit 30m)\n"
+    "`run <repo> [agy|codex|claude] [auto|edits] [30m|2h] <prompt>`: start a coding agent now (default limit 30m)\n"
     "`status [task]` · `cancel <task>` · `workers` · `blocked` · `digest`\n"
     "`update check` · `update`: pull the hub's new code and restart\n"
     "Anything else goes to the coordinator, who answers here."
@@ -50,13 +50,15 @@ def parse_command(text: str) -> dict[str, Any]:
     if h == "run":
         toks = rest.split()
         if len(toks) < 2:
-            return {"cmd": "error", "error": "usage: run <repo> [agy|codex|claude] [30m|2h] <prompt>"}
+            return {"cmd": "error", "error": "usage: run <repo> [agy|codex|claude] [auto|edits] [30m|2h] <prompt>"}
         out: dict[str, Any] = {"cmd": "run", "repo": toks[0], "agent": "agy"}
         body = rest.strip()[len(toks[0]):].strip()
-        for _ in range(2):  # optional agent and time limit, in either order
+        for _ in range(3):  # optional agent, mode and time limit, in any order
             first = body.split(None, 1)[0] if body else ""
             if first.lower() in AGENTS and "agent_set" not in out:
                 out["agent"], out["agent_set"] = first.lower(), True
+            elif first.lower() in ("auto", "edits") and "mode" not in out:
+                out["mode"] = first.lower()
             elif re.fullmatch(r"\d{1,3}[mh]", first.lower()) and "timeout_s" not in out:
                 n = int(first[:-1])
                 out["timeout_s"] = n * (3600 if first.lower().endswith("h") else 60)
@@ -135,6 +137,9 @@ def progress_line(t: dict[str, Any], live: list[str] | None = None) -> str:
             tail = "\n".join(str(res.get("output_tail") or "").splitlines()[-12:])[-900:]
             code = "timed out" if res.get("timed_out") else f"exit {res.get('exit_code')}"
             s += f"\n{code}" + (f"\n```\n{tail}\n```" if tail.strip() else " (no output)")
+        if t["status"] == "failed" and res.get("permission_denied"):
+            s += (f"\n🔒 the agent was refused a tool ({res.get('mode', '?')} mode): {str(res['permission_denied'])[:200]}"
+                  + ("\nThis worker caps agents at edits-only (DECKHAND_AGENT_MODE=edits)." if res.get("mode") == "edits" else ""))
         if t["status"] == "failed" and res.get("worker_version"):
             s += f"\n🏷️ worker runs `{res['worker_version']}`"
         if res.get("tmux_session"):
@@ -246,6 +251,8 @@ class DiscordHubBot(Notifier):
                 params = {"repo": c["repo"], "agent": c["agent"], "prompt": c["prompt"]}
                 if c.get("timeout_s"):
                     params["timeout_s"] = c["timeout_s"]
+                if c.get("mode"):
+                    params["mode"] = c["mode"]
                 t = self.hub.submit("agent.run", params, p,
                                     origin={"via": "discord", "channel_id": ch, "message_id": mid})
             except (PolicyError, PermissionError) as e:

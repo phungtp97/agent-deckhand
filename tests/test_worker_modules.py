@@ -253,6 +253,30 @@ class AgentCommandUnit(unittest.TestCase):
         from worker.delegate import build_agent_command
         cmd = build_agent_command("agy", "/bin/agy", "--do things", model="m1")
         self.assertEqual(cmd, ["/bin/agy", "--mode", "accept-edits", "--model", "m1", "--print=--do things"])
+        self.assertEqual(build_agent_command("agy", "agy", "p", mode="auto"), ["agy", "--mode", "auto", "--print=p"])
+        self.assertEqual(build_agent_command("claude", "claude", "p", mode="auto")[1:4], ["-p", "--permission-mode", "auto"])
+        self.assertIn("sandbox_workspace_write.network_access=true", build_agent_command("codex", "codex", "p", mode="auto"))
+
+    def test_agent_mode_cap_and_denied_detection(self):
+        from worker.delegate import agent_mode
+        from worker.hubtasks import permission_denied
+
+        old = os.environ.pop("DECKHAND_AGENT_MODE", None)
+        try:
+            self.assertEqual(agent_mode(None), "auto")
+            self.assertEqual(agent_mode("edits"), "edits")
+            with self.assertRaises(ValueError):
+                agent_mode("yolo")
+            os.environ["DECKHAND_AGENT_MODE"] = "edits"
+            self.assertEqual(agent_mode("auto"), "edits")
+        finally:
+            os.environ.pop("DECKHAND_AGENT_MODE", None)
+            if old is not None:
+                os.environ["DECKHAND_AGENT_MODE"] = old
+        out = ('jetski: no output produced — a tool required the "command" permission that headless mode '
+               'cannot prompt for, so it was auto-denied.')
+        self.assertTrue(permission_denied("ok\n" + out))
+        self.assertEqual(permission_denied("All tests passed\nI created README.md"), "")
 
 
 class AgentOutUnit(unittest.TestCase):
