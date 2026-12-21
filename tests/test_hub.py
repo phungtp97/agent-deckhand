@@ -647,6 +647,72 @@ class ControlUnit(unittest.TestCase):
         self.assertIn("Re-run", data["content"])
         self.assertEqual(len(self.state.store.tasks(limit=10)), 2)
 
+    def modal_submit(self, cid, fields):
+        d = {"id": "I2", "token": "tok", "type": 5, "channel_id": "C1", "message": {"id": "M9"},
+             "member": {"user": {"id": "U1"}},
+             "data": {"custom_id": "dh:" + cid, "components": [
+                 {"type": 1, "components": [{"type": 4, "custom_id": k, "value": v}]} for k, v in fields.items()]}}
+        self.panel.handle_interaction(d, self.bot.allowed)
+        return self.rest.responses[-1]
+
+    def test_run_flow_with_modal(self):
+        online(self.state, "mac-b")
+        rtype, data = self.click("run:")
+        sel = data["components"][0]["components"][0]
+        self.assertEqual((rtype, sel["type"], sel["options"][0]["value"]), (7, 3, "demo"))
+        rtype, data = self.click(sel["custom_id"][3:], values=["demo"])
+        self.assertIn("Repo: **demo**", data["content"])
+        write = [i for i in self.ids(data) if i and i.startswith("dh:runp:")][0]
+        rtype, modal = self.click(write[3:])
+        self.assertEqual(rtype, 9)  # MODAL
+        self.assertEqual(modal["custom_id"], "dh:runm::demo:agy")
+        self.assertEqual(modal["components"][0]["components"][0]["style"], 2)
+        rtype, data = self.modal_submit("runm::demo:agy", {"prompt": "add a dark mode toggle", "branch": ""})
+        self.assertEqual(rtype, 7)
+        self.assertIn("Started", data["content"])
+        t = self.state.store.tasks(limit=1)[0]
+        self.assertEqual((t["kind"], t["params"]["prompt"], t["origin"]["via"]), ("agent.run", "add a dark mode toggle", "discord"))
+        self.assertNotIn("branch", t["params"])
+        # a repo outside the Discord principal's scope is refused, not started
+        self.state.cfg.sensitive_repos = ["demo"]
+        rtype, data = self.modal_submit("runm:mac-b:demo:agy", {"prompt": "x y z"})
+        self.assertIn("⛔", data["content"])
+        self.assertEqual(len(self.state.store.tasks(limit=10)), 1)
+
+    def test_clear_failed_with_confirmation(self):
+        online(self.state, "mac-b")
+        tids = [self.state.submit("agent.run", {"repo": "demo", "prompt": f"p{i}"}, ALL)["task_id"] for i in range(3)]
+        self.state.store.update_task(tids[0], status="failed", blocked_reason="repeated failure", blocked_at=time.time())
+        self.state.store.update_task(tids[1], status="cancelled")
+        data = self.click("tasks")[1]
+        self.assertIn("dh:tclear", self.ids(data))
+        data = self.click("tclear")[1]
+        self.assertIn("**2**", data["content"])
+        self.assertEqual(len(self.state.store.visible_tasks()), 3)  # nothing cleared before confirming
+        data = self.click("cfm:tclear")[1]
+        self.assertIn("Cleared 2", data["content"])
+        self.assertEqual([t["task_id"] for t in self.state.store.visible_tasks()], [tids[2]])
+        self.assertEqual(self.state.blocked(), [])
+        self.assertNotIn("dh:tclear", self.ids(data))
+        self.assertEqual(len(self.state.store.tasks(limit=10)), 3)  # history kept
+
+    def test_old_database_gets_hidden_column(self):
+        import sqlite3
+
+        path = os.path.join(self.tmp, "old.sqlite3")
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE tasks (task_id TEXT PRIMARY KEY, worker_id TEXT, kind TEXT NOT NULL, params TEXT NOT NULL DEFAULT '{}', "
+                   "repo TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, progress TEXT, result TEXT, "
+                   "artifacts TEXT NOT NULL DEFAULT '[]', flags TEXT NOT NULL DEFAULT '[]', blocked_reason TEXT, blocked_at REAL, "
+                   "origin TEXT NOT NULL DEFAULT '{}', principal TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, "
+                   "updated_at REAL NOT NULL, last_event_at REAL NOT NULL, finished_at REAL)")
+        db.execute("INSERT INTO tasks (task_id, kind, status, created_at, updated_at, last_event_at) VALUES ('t-old','agent.run','failed',1,1,1)")
+        db.commit()
+        db.close()
+        st = Store(path)
+        self.assertEqual(st.clearable_count(), 1)
+        st.close()
+
     def test_worker_control_is_panel_only(self):
         online(self.state, "mac-b")
         with self.assertRaises(PolicyError):

@@ -93,6 +93,12 @@ xfarm profile: run `scripts/hub-install.sh xfarm`. Everything stays on 127.0.0.1
 
 One message with buttons, re-rendered in place (⬅️ Back returns). It works without the coordinator:
 
+- 🚀 **Run** (or 🚀 **Run here** on a worker):
+  1. pick a repo from those the online workers have;
+  2. pick the agent;
+  3. ✏️ write the prompt in a Discord form (modal), with an optional branch.
+
+  Submitting starts the task like `@bot run`, with live progress in the channel.
 - 🖥️ **Workers**: online/offline, then per worker:
   - CPU, RAM and disk; agents, tmux, Android and Flutter; repos; running tasks;
   - 📁 **Repos**: branch, uncommitted changes, last commit, `deckhand/*` branches;
@@ -101,6 +107,7 @@ One message with buttons, re-rendered in place (⬅️ Back returns). It works w
   - ⏸️ **Pause** / ▶️ **Resume**: stop or restart taking new tasks;
   - ⬆️ **Update**: fast-forward and restart the worker service;
   - 🧹 **Cleanup**: close finished tmux sessions, delete old logs and artifacts.
+- 📋 **Tasks**: 🧹 **Clear failed** hides failed and cancelled tasks from the lists, after a confirmation. Their history stays for digests.
 - 📋 **Tasks** / ⚠️ **Blocked**: open a task, then 📜 **Log** (only you see it), 🛑 **Cancel**, 🔁 **Re-run** or ✅ **Unblock**. Task progress messages carry the same buttons.
 - 🏠 **Hub**: version, uptime, coordinator, disk, artifacts and latency, plus 🔍 **Check update**, ⬆️ **Update hub** and 🧹 **Clean artifacts**.
 - 📦 **Add worker**: the install commands with this hub's name filled in. The secret is never posted.

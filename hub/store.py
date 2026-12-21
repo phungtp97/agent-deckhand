@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at     REAL NOT NULL,
     updated_at     REAL NOT NULL,
     last_event_at  REAL NOT NULL,
-    finished_at    REAL
+    finished_at    REAL,
+    hidden         INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
 CREATE TABLE IF NOT EXISTS outbox (
@@ -118,6 +119,9 @@ class Store:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=NORMAL")
             self.db.executescript(SCHEMA)
+            cols = {r["name"] for r in self.db.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "hidden" not in cols:  # databases created before the control panel's "Clear failed"
+                self.db.execute("ALTER TABLE tasks ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
 
     # ---- low level ---------------------------------------------------------------------------
     def q(self, sql: str, args: Iterable[Any] = ()) -> list[dict[str, Any]]:
@@ -215,6 +219,21 @@ class Store:
                 (*st, limit),
             )
         return self.q("SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,))
+
+    def visible_tasks(self, limit: int = 12) -> list[dict[str, Any]]:
+        """Recent tasks minus the ones cleared from the control panel."""
+        return self.q("SELECT * FROM tasks WHERE hidden=0 ORDER BY created_at DESC LIMIT ?", (limit,))
+
+    def clearable_count(self) -> int:
+        return self.one("SELECT COUNT(*) AS n FROM tasks WHERE hidden=0 AND status IN ('failed','cancelled')")["n"]
+
+    def clear_failed(self) -> int:
+        """Hide failed/cancelled tasks from the lists (history stays for digests) and drop their blocked flag."""
+        with self.tx():
+            n = self.clearable_count()
+            self.x("UPDATE tasks SET hidden=1, blocked_reason=NULL, blocked_at=NULL "
+                   "WHERE hidden=0 AND status IN ('failed','cancelled')")
+        return n
 
     def active_tasks(self) -> list[dict[str, Any]]:
         return self.q(

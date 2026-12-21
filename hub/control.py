@@ -4,6 +4,9 @@ Everything here works without the coordinator. Views: home, workers, one worker 
 doctor, Android, drain/resume, update, cleanup), tasks, one task (log, cancel, re-run, unblock),
 blocked, hub (health, update, artifact cleanup) and the worker install guide.
 
+🚀 Run (home, or "Run here" on a worker) picks a repo and an agent with select menus, then opens a
+modal (Discord's only text input) for the prompt; submitting starts an agent.run like `@bot run`.
+
 Clicks arrive as gateway INTERACTION_CREATE events, so the hub needs no public endpoint. Each click
 is checked against the allowed Discord user ids. Fast views answer with UPDATE_MESSAGE (type 7);
 slow ones (anything that asks a worker) first show "⏳ …", then edit the message when done.
@@ -25,7 +28,7 @@ from typing import Any, Callable
 from hub.core import TERMINAL, HubState, NoWorker, PolicyError
 
 PREFIX = "dh:"
-UPDATE_MESSAGE, CHANNEL_MESSAGE, DEFERRED_UPDATE = 7, 4, 6
+UPDATE_MESSAGE, CHANNEL_MESSAGE, DEFERRED_UPDATE, MODAL = 7, 4, 6, 9
 EPHEMERAL = 64
 PRIMARY, SECONDARY, SUCCESS, DANGER = 1, 2, 3, 4
 STATUS_ICON = {"queued": "⏳", "dispatched": "📤", "running": "⚙️", "resuming": "🔌", "succeeded": "✅", "failed": "❌",
@@ -144,6 +147,7 @@ class ControlPanel:
             f"🕒 Updated {time.strftime('%H:%M:%S')}"
         )
         return view(text, rows(
+            button("Run", "run:", "🚀", SUCCESS, disabled=not on),
             button("Workers", "workers", "🖥️", PRIMARY), button("Tasks", "tasks", "📋", PRIMARY),
             button(f"Blocked ({len(blocked)})", "blocked", "⚠️", DANGER if blocked else SECONDARY),
             button("Hub", "hub", "🏠"), button("Add worker", "install", "📦"),
@@ -188,6 +192,7 @@ class ControlPanel:
             text += f"\n\n{note}"
         on = w["online"]
         return view(text, rows(
+            button("Run here", f"run:{wid}", "🚀", SUCCESS, disabled=not on or w["drained"]),
             button("Repos", f"wrepos:{wid}", "📁", disabled=not on), button("Doctor", f"wdoc:{wid}", "🩺", disabled=not on),
             button("Android", f"wand:{wid}", "📱"),
             button("Resume" if w["drained"] else "Pause", f"{'wresume' if w['drained'] else 'wdrain'}:{wid}",
@@ -208,10 +213,10 @@ class ControlPanel:
         return view(text + ("" if can else "\n_Screenshot needs a connected device or a running emulator._"),
                     rows(button("Screenshot", f"wshot:{wid}", "📸", PRIMARY, disabled=not can), back(f"w:{wid}")))
 
-    def tasks(self) -> dict[str, Any]:
-        ts = self.hub.store.tasks(limit=12)
+    def tasks(self, note: str = "") -> dict[str, Any]:
+        ts = self.hub.store.visible_tasks(12)
         if not ts:
-            return view("📋 **Tasks**\nNo tasks yet.", rows(back()))
+            return view("📋 **Tasks**\nNo tasks yet." + (f"\n\n{note}" if note else ""), rows(back()))
         lines = ["📋 **Recent tasks**"]
         opts = []
         for t in ts:
@@ -220,7 +225,75 @@ class ControlPanel:
             lines.append(f"{icon} `{t['task_id']}` {what} · {t['status']} · {t.get('worker_id') or '—'} · {ago(t['created_at'])}")
             opts.append({"label": f"{t['task_id']} · {what}"[:100], "value": t["task_id"],
                          "description": f"{t['status']} · {ago(t['created_at'])}"[:100], "emoji": {"name": icon}})
-        return view("\n".join(lines), [select("task", "🔎 Open a task…", opts), *rows(button("Refresh", "tasks", "🔄"), back())])
+        if note:
+            lines.append(f"\n{note}")
+        n = self.hub.store.clearable_count()
+        return view("\n".join(lines), [select("task", "🔎 Open a task…", opts), *rows(
+            button(f"Clear failed ({n})", "tclear", "🧹", DANGER) if n else None,
+            button("Refresh", "tasks", "🔄"), back())])
+
+    # ---- 🚀 run: repo → agent → prompt (modal) ----------------------------------------------
+    def _run_targets(self, wid: str) -> list[dict[str, Any]]:
+        ws = [w for w in self.hub.workers_view() if w["online"] and not w["drained"]]
+        if wid:
+            ws = [w for w in ws if w["worker_id"] == wid]
+        return ws
+
+    def run_start(self, wid: str = "", note: str = "") -> dict[str, Any]:
+        ws = self._run_targets(wid)
+        where = f"on **{wid}**" if wid else "on the least busy worker that has the repo"
+        repos: dict[str, list[str]] = {}
+        for w in ws:
+            for r in (self.hub.store.worker(w["worker_id"]) or {}).get("caps", {}).get("repos") or []:
+                repos.setdefault(r, []).append(w["worker_id"])
+        if not repos:
+            msg = "no worker is online" if not ws else "no repo is available (check `--allow-repo` / `--repos-root`)"
+            return view(f"🚀 **New task** {where}\n⚠️ {msg}" + (f"\n\n{note}" if note else ""), rows(back(f"w:{wid}" if wid else "home")))
+        opts = [{"label": r[:100], "value": r[:100], "description": ("on " + ", ".join(v))[:100], "emoji": {"name": "📁"}}
+                for r, v in sorted(repos.items())]
+        text = f"🚀 **New task** {where}\n1️⃣ Pick a repo" + (f"\n\n{note}" if note else "")
+        return view(text, [select(f"runrepo:{wid}", "📁 Repo…", opts), *rows(back(f"w:{wid}" if wid else "home"))])
+
+    def run_agent(self, wid: str, repo: str, agent: str = "", note: str = "") -> dict[str, Any]:
+        ws = [w for w in self._run_targets(wid)
+              if repo in ((self.hub.store.worker(w["worker_id"]) or {}).get("caps", {}).get("repos") or [])]
+        agents = sorted({a for w in ws for a in w["coding_agents"]})
+        if not agents:
+            return self.run_start(wid, f"⚠️ no online worker has `{repo}` with a coding agent")
+        agent = agent if agent in agents else ("agy" if "agy" in agents else agents[0])
+        opts = [{"label": a, "value": a, "emoji": {"name": "🤖"}, "default": a == agent} for a in agents]
+        text = (f"🚀 **New task**\n📁 Repo: **{repo}**\n🤖 Agent: **{agent}**\n"
+                f"🖥️ Worker: **{wid or 'auto (least busy)'}**\n2️⃣ Change the agent if you like, then ✏️ write the prompt"
+                + (f"\n\n{note}" if note else ""))
+        return view(text, [select(f"runagent:{wid}:{repo}", "🤖 Agent…", opts), *rows(
+            button("Write prompt", f"runp:{wid}:{repo}:{agent}", "✏️", SUCCESS), back(f"run:{wid}"))])
+
+    @staticmethod
+    def run_modal(wid: str, repo: str, agent: str) -> dict[str, Any]:
+        return {
+            "custom_id": f"{PREFIX}runm:{wid}:{repo}:{agent}"[:100],
+            "title": f"🚀 {agent} on {repo}"[:45],
+            "components": [
+                {"type": 1, "components": [{"type": 4, "custom_id": "prompt", "label": "What should the agent do?", "style": 2,
+                                            "min_length": 3, "max_length": 4000, "required": True,
+                                            "placeholder": "e.g. Add a dark mode toggle to settings, with a widget test"}]},
+                {"type": 1, "components": [{"type": 4, "custom_id": "branch", "label": "Branch (optional)", "style": 1,
+                                            "max_length": 100, "required": False,
+                                            "placeholder": "empty = its own deckhand/<task> branch"}]},
+            ],
+        }
+
+    def run_submit(self, wid: str, repo: str, agent: str, fields: dict[str, str], ch: str) -> dict[str, Any]:
+        prompt = (fields.get("prompt") or "").strip()
+        params: dict[str, Any] = {"repo": repo, "agent": agent, "prompt": prompt}
+        if (fields.get("branch") or "").strip():
+            params["branch"] = fields["branch"].strip()
+        try:
+            t = self.hub.submit("agent.run", params, self.principal(), worker_id=wid or None,
+                                origin={"via": "discord", "channel_id": ch})
+        except (PolicyError, PermissionError, NoWorker, ValueError) as e:
+            return self.run_agent(wid, repo, agent, f"⛔ {e}")
+        return self.task(t["task_id"], "🚀 Started. Live progress is posted below in the channel.")
 
     def task(self, tid: str, note: str = "") -> dict[str, Any]:
         from hub.discord import progress_line
@@ -323,13 +396,16 @@ class ControlPanel:
             self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, {"content": "⛔ You can't use this panel.", "flags": EPHEMERAL})
             return
         vals = (d.get("data") or {}).get("values") or []
+        vals = [str(v) for v in vals]
+        fields = {c.get("custom_id"): c.get("value") for row in (d.get("data") or {}).get("components") or []
+                        for c in ([row.get("component")] if row.get("component") else row.get("components") or []) if c}
         action, _, arg = cid[len(PREFIX):].partition(":")
         if action == "task" and vals:
             action, arg = "t", str(vals[0])
         ch = str(d.get("channel_id") or "")
         mid = str((d.get("message") or {}).get("id") or "")
         try:
-            self._dispatch(action, arg, iid, itok, ch, mid)
+            self._dispatch(action, arg, iid, itok, ch, mid, vals, fields)
         except Exception as e:  # never leave the click spinning
             try:
                 self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, {"content": f"⚠️ {str(e)[:300]}", "flags": EPHEMERAL})
@@ -339,7 +415,9 @@ class ControlPanel:
     def _update(self, iid: str, itok: str, v: dict[str, Any]) -> None:
         self.rest.respond_interaction(iid, itok, UPDATE_MESSAGE, v)
 
-    def _dispatch(self, action: str, arg: str, iid: str, itok: str, ch: str, mid: str) -> None:
+    def _dispatch(self, action: str, arg: str, iid: str, itok: str, ch: str, mid: str,
+                  vals: list[str] | None = None, fields: dict[str, Any] | None = None) -> None:
+        vals, fields = vals or [], fields or {}
         fast = {
             "home": lambda: self.home(), "workers": lambda: self.workers(), "w": lambda: self.worker(arg),
             "wand": lambda: self.android(arg), "tasks": lambda: self.tasks(), "t": lambda: self.task(arg),
@@ -347,6 +425,24 @@ class ControlPanel:
         }
         if action in fast:
             return self._update(iid, itok, fast[action]())
+        if action == "run":
+            return self._update(iid, itok, self.run_start(arg))
+        if action == "runrepo":
+            return self._update(iid, itok, self.run_agent(arg, vals[0] if vals else ""))
+        if action == "runagent":
+            wid, _, repo = arg.partition(":")
+            return self._update(iid, itok, self.run_agent(wid, repo, vals[0] if vals else ""))
+        if action in ("runp", "runm"):
+            wid, _, rest = arg.partition(":")
+            repo, _, agent = rest.rpartition(":")
+            if action == "runp":
+                return self.rest.respond_interaction(iid, itok, MODAL, self.run_modal(wid, repo, agent))
+            return self._update(iid, itok, self.run_submit(wid, repo, agent, fields, ch))
+        if action == "tclear":
+            n = self.hub.store.clearable_count()
+            return self._update(iid, itok, self.confirm(f"Clear **{n}** failed/cancelled task(s) from the lists? "
+                                                        "History stays for digests; their ⚠️ blocked flag is dropped.",
+                                                        "cfm:tclear", "tasks"))
         if action in ("wdrain", "wresume"):
             self.hub.set_drained(arg, action == "wdrain")
             note = "⏸️ Paused: no new tasks go to this worker; running ones continue." if action == "wdrain" else "▶️ Resumed: it takes new tasks again."
@@ -381,6 +477,9 @@ class ControlPanel:
             return self._update(iid, itok, self.hub_view(f"🧹 Removed {n} artifact folder(s) older than {self.hub.cfg.artifact_ttl_days} days."))
         if action == "cfm":
             what, _, rest = arg.partition(":")
+            if what == "tclear":
+                n = self.hub.store.clear_failed()
+                return self._update(iid, itok, self.tasks(f"🧹 Cleared {n} task(s)."))
             if what == "tcancel":
                 self.hub.cancel(rest)
                 return self._update(iid, itok, self.task(rest, "🛑 Cancelled."))

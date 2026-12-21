@@ -215,7 +215,7 @@ class DiscordHubBot(Notifier):
             if c["arg"]:
                 t = self.hub.store.task(c["arg"])
                 return progress_line(t) if t else f"unknown task `{c['arg']}`"
-            ts = self.hub.store.tasks(limit=8)
+            ts = self.hub.store.visible_tasks(8)
             return "\n".join(progress_line(t).split("\n")[0] for t in ts) or "no tasks yet"
         if cmd == "cancel":
             try:
@@ -449,7 +449,7 @@ class DiscordHubBot(Notifier):
                                 asyncio.ensure_future(asyncio.to_thread(self.announce_restart))
                             elif ev == "MESSAGE_CREATE":
                                 asyncio.ensure_future(self._on_message(d))
-                            elif ev == "INTERACTION_CREATE" and d.get("type") == 3:
+                            elif ev == "INTERACTION_CREATE" and d.get("type") in (3, 5):  # button/select, modal submit
                                 asyncio.ensure_future(asyncio.to_thread(self.panel.handle_interaction, d, self.allowed))
             except asyncio.CancelledError:
                 break
