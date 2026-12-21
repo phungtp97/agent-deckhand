@@ -26,7 +26,8 @@ from hub.store import TERMINAL
 from worker.tools import MCP_TOOLS as WORKER_TOOLS
 
 SECRET_RE = re.compile(r"dh[ksj]_[A-Za-z0-9_-]{16,}|[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|-----BEGIN [A-Z ]*PRIVATE KEY")
-QUIET_TOOLS = {"inbox_next", "reply", "acknowledge", "progress", "initialize"}
+WAIT_DEFAULT_S, WAIT_MAX_S, WAIT_TICK_S, LISTEN_GRACE_S = 35.0, 40.0, 0.5, 60.0
+QUIET_TOOLS = {"inbox_wait", "inbox_next", "reply", "acknowledge", "progress", "initialize"}
 TOOL_ICONS = {"run": "▶️", "task_status": "🔎", "task_wait": "⏳", "task_log": "📜", "workers": "🖥️", "worker_status": "🖥️",
               "cancel": "⏹️", "retry": "🔁", "push": "⬆️"}
 
@@ -51,8 +52,17 @@ HUB_TOOLS: list[dict[str, Any]] = [
         "Returns {empty:true} when there is nothing. A message you don't reply to comes back after the lease. "
         "Context comes with it: `summary` (the conversation summary you saved last time with reply(summary=...)), "
         "`recent` (the last few messages in this channel with your replies) and `replying_to` (the message the user "
-        "answered in Discord, with its task_id when it is about a task). Read them before answering.",
+        "answered in Discord, with its task_id when it is about a task). Read them before answering. "
+        "`now` lists the workers and the running, blocked or recently finished tasks: answer status questions from it "
+        "without calling workers or task_status.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "inbox_wait",
+        "description": "Like inbox_next, but waits up to wait_s seconds for a message instead of returning empty at once. "
+        "Call it in a loop to stay ready: a message reaches you within about a second, with no new session to start. "
+        "While you are in it (and for a minute after), the wake-up hook does not start another session.",
+        "inputSchema": {"type": "object", "properties": {"wait_s": {"type": "number", "minimum": 1, "maximum": 40, "default": 35}}},
     },
     {
         "name": "inbox_peek",
@@ -340,33 +350,16 @@ class HubMcp:
     def _call(self, name: str, a: dict[str, Any], p: Principal) -> Any:
         hub, st = self.hub, self.hub.store
         if name == "inbox_next":
-            st.meta_set("coordinator_last_poll", str(time.time()))
-            st.meta_set("coordinator_name", p.name)
-            row = st.inbox_claim(p.name, hub.cfg.inbox_lease_s)
-            if not row:
-                return {"empty": True}
-            st.meta_set(f"handling:{p.name}", json.dumps({"inbox_id": row["id"], "at": time.time()}))
-            if not row.get("claimed_before"):
-                try:
-                    self.notifier.claimed(row)
-                except Exception:
-                    pass
-            ctx = st.context_get(row.get("channel_id") or "")
-            try:
-                replying_to = json.loads(row.get("reply_to") or "null")
-            except ValueError:
-                replying_to = None
-            return {
-                "inbox_id": row["id"],
-                "from": row["author_name"] or row["author_id"],
-                "source": row["source"],
-                "text": row["content"],
-                "received_at": row["created_at"],
-                "waiting_s": round(time.time() - row["created_at"]),
-                "summary": ctx["summary"] if ctx else "",
-                "recent": st.recent_turns(row.get("channel_id") or "", row["id"]),
-                "replying_to": replying_to,
-            }
+            return self._next(p)
+        if name == "inbox_wait":
+            wait_s = max(1.0, min(float(a.get("wait_s") or WAIT_DEFAULT_S), WAIT_MAX_S))
+            deadline = time.time() + wait_s
+            while True:
+                st.meta_set(f"listening:{p.name}", str(time.time() + LISTEN_GRACE_S))
+                got = self._next(p)
+                if not got.get("empty") or time.time() >= deadline:
+                    return got if not got.get("empty") else {"empty": True, "waited_s": round(wait_s)}
+                time.sleep(WAIT_TICK_S)
         if name == "inbox_peek":
             prev_peek = float(st.meta_get(f"last_peek:{p.name}", "0") or 0)
             st.meta_set(f"last_peek:{p.name}", str(time.time()))
@@ -375,6 +368,8 @@ class HubMcp:
             now = time.time()
             waiting = [r for r in st.inbox_waiting() if not r["claimed_at"] or r["claimed_at"] < now - hub.cfg.inbox_lease_s]
             blocked = hub.blocked()
+            if float(st.meta_get(f"listening:{p.name}", "0") or 0) > now:  # a session is in inbox_wait: don't wake another
+                return {"waiting": 0, "listener": True, "held": len(waiting), "blocked": len(blocked), "new_blocked": 0}
             return {"waiting": len(waiting), "oldest_s": round(now - waiting[0]["created_at"]) if waiting else 0,
                     "blocked": len(blocked), "new_blocked": sum(1 for t in blocked if (t["blocked_at"] or 0) > prev_peek)}
         if name == "reply":
@@ -469,6 +464,66 @@ class HubMcp:
             wid = args.pop("worker_id", None)
             return self._worker_tool(name, args, wid, p)
         raise KeyError(f"tool '{name}'")
+
+    def _next(self, p: Principal) -> dict[str, Any]:
+        hub, st = self.hub, self.hub.store
+        st.meta_set("coordinator_last_poll", str(time.time()))
+        st.meta_set("coordinator_name", p.name)
+        row = st.inbox_claim(p.name, hub.cfg.inbox_lease_s)
+        if not row:
+            return {"empty": True}
+        st.meta_set(f"handling:{p.name}", json.dumps({"inbox_id": row["id"], "at": time.time()}))
+        if not row.get("claimed_before"):
+            try:
+                self.notifier.claimed(row)
+            except Exception:
+                pass
+        ctx = st.context_get(row.get("channel_id") or "")
+        try:
+            replying_to = json.loads(row.get("reply_to") or "null")
+        except ValueError:
+            replying_to = None
+        return {
+            "inbox_id": row["id"],
+            "from": row["author_name"] or row["author_id"],
+            "source": row["source"],
+            "text": row["content"],
+            "received_at": row["created_at"],
+            "waiting_s": round(time.time() - row["created_at"]),
+            "summary": ctx["summary"] if ctx else "",
+            "recent": st.recent_turns(row.get("channel_id") or "", row["id"]),
+            "replying_to": replying_to,
+            "now": self._snapshot(p),
+        }
+
+    def _snapshot(self, p: Principal) -> dict[str, Any]:
+        """What a coordinator usually looks up first, so it can answer without more calls: the workers and the
+        tasks that are running, blocked or finished in the last hour, limited to the repos this token may use."""
+        hub, st = self.hub, self.hub.store
+        sens = hub.cfg.sensitive_repos
+        ok = lambda repo: p.may_use_repo(repo or "", sens)[0]  # noqa: E731
+        workers = [{"worker_id": w["worker_id"], "online": w["online"], "busy": w["active_tasks"],
+                    "agents": w["coding_agents"], "drained": w["drained"],
+                    "repos": w["repos"] if isinstance(w["repos"], str) else [r for r in w["repos"] if ok(r)]}
+                   for w in hub.workers_view()]
+        now = time.time()
+        tasks = []
+        for t in st.tasks(limit=40):
+            if t["kind"] != "agent.run" or not ok(t.get("repo") or ""):
+                continue
+            live = t["status"] not in ("succeeded", "failed", "cancelled")
+            if not live and now - (t.get("finished_at") or t["created_at"]) > 3600:
+                continue
+            x = {"task_id": t["task_id"], "repo": t.get("repo"), "agent": (t.get("params") or {}).get("agent"),
+                 "worker_id": t.get("worker_id"), "status": t["status"], "age_s": round(now - t["created_at"])}
+            if t.get("blocked_reason"):
+                x["blocked_reason"] = t["blocked_reason"]
+            if live and hub.pending_permission(t["task_id"]):
+                x["waiting_for_human_approval"] = True
+            tasks.append(x)
+            if len(tasks) >= 8:
+                break
+        return {"workers": workers, "tasks": tasks}
 
     def _origin(self, p: Principal, inbox_id: Any = None) -> dict[str, Any]:
         """Where the bot posts a coordinator-started agent run: under the message being handled

@@ -8,6 +8,7 @@ No Discord, Muse, Flutter or real coding agent needed.
 import asyncio
 import hashlib
 import json
+import threading
 import os
 import secrets
 import shutil
@@ -413,6 +414,31 @@ class BotUnit(unittest.TestCase):
         m.call("progress", {"text": "saving the note"}, ALL)
         m.call("acknowledge", {"inbox_id": row["inbox_id"]}, ALL)
         self.assertEqual(len(getattr(self.rest, "deleted", [])), 1)
+
+    def test_snapshot_and_inbox_wait(self):
+        online(self.state, "w1")
+        m = HubMcp(self.state, self.bot)
+        self.state.submit("agent.run", {"repo": "demo", "prompt": "x", "agent": "agy"}, ALL, "w1")
+        hidden = self.state.submit("agent.run", {"repo": "demo", "prompt": "y", "agent": "agy"}, ALL, "w1")
+        self.state.store.update_task(hidden["task_id"], repo="work-repo")
+        self.bot.handle_message(self.msg("status?"))
+        got = json.loads(m.call("inbox_next", {}, ALL)["content"][0]["text"])
+        self.assertEqual(got["now"]["workers"][0]["worker_id"], "w1")
+        self.assertEqual([t["repo"] for t in got["now"]["tasks"]], ["demo"], "sensitive repos stay out of the snapshot")
+        # inbox_wait returns as soon as a message arrives, and holds the wake-up hook meanwhile
+        threading.Timer(0.6, lambda: self.bot.handle_message({**self.msg("hi"), "id": "W1"})).start()
+        t0 = time.time()
+        got = json.loads(m.call("inbox_wait", {"wait_s": 5}, ALL)["content"][0]["text"])
+        self.assertEqual(got["text"], "hi")
+        self.assertLess(time.time() - t0, 2.5)
+        self.bot.handle_message({**self.msg("later"), "id": "W2"})
+        peek = json.loads(m.call("inbox_peek", {}, ALL)["content"][0]["text"])
+        self.assertEqual((peek["waiting"], peek["held"], peek["listener"]), (0, 1, True))
+        m.call("inbox_next", {}, ALL)
+        t0 = time.time()
+        got = json.loads(m.call("inbox_wait", {"wait_s": 1}, ALL)["content"][0]["text"])
+        self.assertTrue(got["empty"])
+        self.assertGreaterEqual(time.time() - t0, 0.9)
 
     def test_inbox_reactions(self):
         import asyncio as aio
