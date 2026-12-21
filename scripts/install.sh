@@ -68,7 +68,7 @@ if [ "${SKIP_FLUTTER:-0}" != 1 ]; then
 fi
 
 # 3. Python venv with pinned deps
-if [ ! -x "$HERE/.venv/bin/python" ]; then python3 -m venv "$HERE/.venv"; changed=1; fi
+if [ ! -x "$HERE/.venv/bin/python" ]; then "${PYTHON:-python3}" -m venv "$HERE/.venv"; changed=1; fi
 if ! "$HERE/.venv/bin/pip" freeze 2>/dev/null | sort | diff -q - <(sort "$HERE/requirements.txt") >/dev/null 2>&1; then
   "$HERE/.venv/bin/pip" install -q -r "$HERE/requirements.txt"; changed=1
 else log "python deps match requirements.txt"; fi

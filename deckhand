@@ -4,7 +4,27 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY="$DIR/.venv/bin/python"
 if [[ ! -x "$PY" ]]; then
-  PY="python3"
+  # First run on a new machine: pick a Python >= 3.11 and build .venv with the pinned deps.
+  BASE=""
+  for c in python3.13 python3.12 python3.11 python3; do
+    if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+      BASE="$(command -v "$c")"; break
+    fi
+  done
+  if [[ -z "$BASE" ]]; then
+    echo "deckhand needs Python 3.11 or newer (found: $(python3 --version 2>&1 || echo none))." >&2
+    if [[ "$(uname -s)" == Darwin ]]; then
+      echo "Install it with Homebrew: brew install python@3.12   (Homebrew: https://brew.sh), then run this again." >&2
+    else
+      echo "Install python3.11+ with your package manager (Ubuntu: sudo apt install python3 python3-venv), then run this again." >&2
+    fi
+    exit 1
+  fi
+  echo "[deckhand] first run: setting up Python ($("$BASE" --version 2>&1)) in $DIR/.venv"
+  # Linux: don't download the pinned Flutter SDK just to join (run scripts/install.sh later for it).
+  # macOS: install.sh only looks for a Flutter already on PATH.
+  if [[ "$(uname -s)" != Darwin ]]; then export SKIP_FLUTTER="${SKIP_FLUTTER:-1}"; fi
+  PYTHON="$BASE" "$DIR/scripts/install.sh" >&2
 fi
 export PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}"
 exec "$PY" -m worker.cli "$@"
