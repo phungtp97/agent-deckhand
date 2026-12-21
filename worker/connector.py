@@ -182,6 +182,7 @@ class Worker:
 
         self.watch = WorkerWatch(state_dir, worker_id)
         self.alerts_on = False
+        self.approvals_on = False  # the hub relays ACP permission questions (welcome feature "permission")
         st = {}
         try:
             st = json.load(open(self.state_path, encoding="utf-8"))
@@ -403,6 +404,7 @@ class Worker:
         )
         wl = json.loads(await ws.recv())
         self.alerts_on = "worker.alert" in (wl.get("features") or [])
+        self.approvals_on = "permission" in (wl.get("features") or [])
         if wl.get("type") != "welcome" or not hmac.compare_digest(
             wl.get("proof", ""), proof(self.secret, "orch", cnonce)
         ):
@@ -512,6 +514,11 @@ class Worker:
             if tid in self.tasks or tid in self.finished:
                 return
             self.tasks[tid] = asyncio.create_task(self._run_task(tid, m["kind"], m.get("params", {})))
+        elif t == "permission.answer":
+            ok = await asyncio.to_thread(self.toolbox.answer_permission, m.get("task_id", ""), m.get("request_id"),
+                                         str(m.get("option_id") or ""), str(m.get("by") or ""))
+            if not ok:
+                await self.log("warn", f"permission answer for {m.get('task_id')} #{m.get('request_id')} arrived too late")
         elif t == "task.cancel":
             tk = self.tasks.get(m["task_id"])
             if tk:
@@ -672,6 +679,8 @@ class Worker:
                 for pth in arts:
                     await self._upload(tid, pth)
             elif kind == "agent.run":
+                if getattr(self, "approvals_on", False):
+                    params = {**params, "_acp": True}
                 result = await self.toolbox.run_agent(tid, params, self.emit, asyncio.sleep, adopt=adopt)
                 files = result.pop("out_files", None) or []
                 for pth in files:

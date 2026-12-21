@@ -1,6 +1,6 @@
 """The hub's Discord bot: always-on ingress, instant ack, direct `run`, live progress, alerts.
 
-* `@bot run <repo> [agy|codex|claude] [auto|edits] [30m|2h] <prompt>` starts work directly (no coordinator).
+* `@bot run <repo> [agy|codex|claude] [auto|edits|ask] [30m|2h] <prompt>` starts work directly (no coordinator).
 * `@bot status [task]`, `cancel <task>`, `workers`, `blocked`, `digest`, `help`.
 * `@bot control` posts the control panel (buttons; see hub/control.py).
 * `@bot update [check]` pulls the hub's new code (fast-forward only) and restarts the service.
@@ -34,7 +34,7 @@ LIVE_LINES = 8  # agent output lines shown in the progress message while a task 
 HELP = (
     "**deckhand hub**\n"
     "🎛️ `control`: control panel with buttons (workers, repos, doctor, tasks, hub, add worker)\n"
-    "`run <repo> [agy|codex|claude] [auto|edits] [30m|2h] <prompt>`: start a coding agent now (default limit 30m)\n"
+    "`run <repo> [agy|codex|claude] [auto|edits|ask] [30m|2h] <prompt>`: start a coding agent now (default limit 30m)\n"
     "`status [task]` · `cancel <task>` · `workers` · `blocked` · `digest`\n"
     "`update check` · `update`: pull the hub's new code and restart\n"
     "Anything else goes to the coordinator, who answers here."
@@ -50,14 +50,14 @@ def parse_command(text: str) -> dict[str, Any]:
     if h == "run":
         toks = rest.split()
         if len(toks) < 2:
-            return {"cmd": "error", "error": "usage: run <repo> [agy|codex|claude] [auto|edits] [30m|2h] <prompt>"}
+            return {"cmd": "error", "error": "usage: run <repo> [agy|codex|claude] [auto|edits|ask] [30m|2h] <prompt>"}
         out: dict[str, Any] = {"cmd": "run", "repo": toks[0], "agent": "agy"}
         body = rest.strip()[len(toks[0]):].strip()
         for _ in range(3):  # optional agent, mode and time limit, in any order
             first = body.split(None, 1)[0] if body else ""
             if first.lower() in AGENTS and "agent_set" not in out:
                 out["agent"], out["agent_set"] = first.lower(), True
-            elif first.lower() in ("auto", "edits") and "mode" not in out:
+            elif first.lower() in ("auto", "edits", "ask") and "mode" not in out:
                 out["mode"] = first.lower()
             elif re.fullmatch(r"\d{1,3}[mh]", first.lower()) and "timeout_s" not in out:
                 n = int(first[:-1])
@@ -147,7 +147,10 @@ def progress_line(t: dict[str, Any], live: list[str] | None = None) -> str:
     return s
 
 
-def report_text(t: dict[str, Any], limit: int = 1500) -> str:
+REPORT_LIMIT = 1500
+
+
+def report_text(t: dict[str, Any], limit: int = REPORT_LIMIT) -> str:
     """The agent's report for Discord: REPORT.md, or the end of its output when it wrote none."""
     res = t.get("result") or {}
     if not isinstance(res, dict) or t["status"] not in ("succeeded", "failed"):
@@ -346,9 +349,37 @@ class DiscordHubBot(Notifier):
         if event == "worker.alert" and self.alerts:
             threading.Thread(target=self._worker_alert, args=(extra.get("worker_id"), extra.get("alert") or {}), daemon=True).start()
             return
+        if event in ("task.permission", "task.permission_done") and task:
+            threading.Thread(target=self._permission, args=(event, task, extra.get("body") or {}), daemon=True).start()
         if not task or not self.loop:
             return
         self.loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self._task_update(event, task)))
+
+    def _permission(self, event: str, t: dict[str, Any], body: dict[str, Any]) -> None:
+        """Post the agent's question with buttons; when it's settled, edit it to say how."""
+        from hub.control import permission_done_text, permission_view
+
+        try:
+            ch = (t.get("origin") or {}).get("channel_id") or self.channel_id
+            rid = body.get("request_id")
+            key = f"permmsg:{t['task_id']}:{rid}"
+            if event == "task.permission":
+                req = self.hub.pending_permission(t["task_id"])
+                if not req or req.get("request_id") != rid or self.hub.store.meta_get(key):
+                    return
+                mention = " ".join(f"<@{u}>" for u in sorted(self.allowed))
+                r = self.rest.send_raw_payload(ch, permission_view(t, req, mention), timeout_s=30.0)
+                self.hub.store.meta_set(key, f"{ch}:{r.get('id', '')}")
+                return
+            where = self.hub.store.meta_get(key) or ""
+            ch2, _, mid = where.partition(":")
+            if mid:
+                ev = next((e["body"] for e in reversed(self.hub.store.events(t["task_id"], 400))
+                           if e["type"] == "task.permission" and (e["body"] or {}).get("request_id") == rid), None)
+                self.rest.edit_raw_payload(ch2, mid, {"content": permission_done_text(t, ev, body)[:1990], "components": []})
+                self.hub.store.meta_del(key)
+        except Exception as e:
+            print(json.dumps({"event": "permission_post_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
 
     def _worker_alert(self, wid: str, a: dict[str, Any]) -> None:
         try:
@@ -417,7 +448,10 @@ class DiscordHubBot(Notifier):
             o["final_posted"] = True
             self.hub.store.update_task(tid, origin=o)
             arts = [a for a in t.get("artifacts") or [] if a.get("path") and os.path.isfile(a["path"])]
-            small = [a["path"] for a in arts if os.path.getsize(a["path"]) <= MAX_ATTACH][:10]
+            res = t.get("result") if isinstance(t.get("result"), dict) else {}
+            whole = len(str(res.get("report") or "")) <= REPORT_LIMIT  # the message already shows all of it
+            small = [a["path"] for a in arts if os.path.getsize(a["path"]) <= MAX_ATTACH
+                     and not (whole and a.get("name") == "REPORT.md")][:10]
             big = [a for a in arts if os.path.getsize(a["path"]) > MAX_ATTACH]
             report = report_text(t) if t["kind"] == "agent.run" else ""
             if report or small or big:

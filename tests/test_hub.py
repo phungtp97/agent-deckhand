@@ -293,6 +293,7 @@ def git_repo(path: str) -> None:
 
 FAKE_AGY = """#!/bin/bash
 if [ "$1" = "--version" ]; then echo "fake agy 1.0"; exit 0; fi
+if [ "$1" = "acp" ]; then exec "$FAKE_PY" "$(dirname "$0")/fake_acp.py" "$@"; fi
 echo "fake agy: $*"
 if [ -n "$FAKE_AUTH" ]; then echo "Error: not logged in. Run agy login first."; exit 1; fi
 for i in 1 2 3; do echo "step $i"; sleep 0.3; done
@@ -301,6 +302,41 @@ echo "edit" >> NOTES.md
 mkdir -p .deckhand/out && echo "fake report: built it" > .deckhand/out/REPORT.md
 echo "All tests passed"
 exit ${FAKE_EXIT:-0}
+"""
+
+
+# A minimal ACP agent: asks permission for one command, does it only when allowed.
+FAKE_ACP = r"""
+import json, sys
+def send(o):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", **o}) + "\n"); sys.stdout.flush()
+def note(u):
+    send({"method": "session/update", "params": {"sessionId": "s1", "update": u}})
+for line in sys.stdin:
+    m = json.loads(line)
+    meth, mid = m.get("method"), m.get("id")
+    if meth == "initialize":
+        send({"id": mid, "result": {"protocolVersion": 1}})
+    elif meth == "session/new":
+        send({"id": mid, "result": {"sessionId": "s1", "modes": {"currentModeId": "default", "availableModes": [
+            {"id": "default"}, {"id": "accept-edits"}, {"id": "auto"}]}}})
+    elif meth == "session/set_mode":
+        send({"id": mid, "result": {}})
+    elif meth == "session/prompt":
+        note({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "flutter pub get", "kind": "execute",
+              "rawInput": {"BypassSandbox": True, "CommandLine": "flutter pub get", "toolSummary": "Fetch packages"}})
+        send({"id": "p1", "method": "session/request_permission", "params": {"sessionId": "s1",
+              "toolCall": {"toolCallId": "c1", "title": "flutter pub get", "kind": "execute",
+                           "rawInput": {"BypassSandbox": True, "CommandLine": "flutter pub get", "toolSummary": "Fetch packages"}},
+              "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                          {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]}})
+        ans = json.loads(sys.stdin.readline())
+        allowed = ans["result"]["outcome"].get("optionId") == "allow"
+        if allowed:
+            open("NOTES.md", "a").write("packages\n")
+        note({"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
+              "text": "Fetched packages. All tests passed" if allowed else "I was not allowed to fetch packages."}})
+        send({"id": mid, "result": {"stopReason": "end_turn"}})
 """
 
 
@@ -315,6 +351,8 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         with open(os.path.join(self.bin, "agy"), "w") as f:
             f.write(FAKE_AGY)
         os.chmod(os.path.join(self.bin, "agy"), 0o755)
+        with open(os.path.join(self.bin, "fake_acp.py"), "w") as f:
+            f.write(FAKE_ACP)
         self.cfg = cfg_for(os.path.join(self.tmp, "hub"), sensitive_repos=["work-repo"])
         self.token = self.cfg.add_token("muse", ["demo", "demo2"])
         self.procs = []
@@ -346,7 +384,8 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def spawn(self, wid, tmux=False, extra_env=None):
-        env = {**os.environ, "WORKER_SECRET": SECRET, "PATH": self.bin + os.pathsep + os.environ["PATH"],
+        env = {**os.environ, "WORKER_SECRET": SECRET, "PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_PY": sys.executable,
+               "DECKHAND_ACP": "0",  # print mode unless a test turns ACP on
                "HUB_API_URL": f"http://127.0.0.1:{self.hub.api_port}", "DECKHAND_NO_TMUX": "0" if tmux else "1",
                **(extra_env or {})}
         p = subprocess.Popen([sys.executable, "-m", "worker.cli", "connect", "--url", f"ws://127.0.0.1:{self.ws_port}/worker",
@@ -476,6 +515,42 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t["status"], "succeeded", t["result"])
         self.assertTrue(t["result"].get("adopted"))
         self.assertIn("All tests passed", t["result"]["output_tail"])
+
+    async def test_permission_request_answered_from_the_hub(self):
+        self.spawn("mac-b", extra_env={"DECKHAND_ACP": "1"})
+        await self.registered("mac-b")
+        t = await asyncio.to_thread(self.hub.state.submit, "agent.run", {"repo": "demo", "prompt": "get packages"}, ALL)
+        tid = t["task_id"]
+        req = await self.until(lambda: self.hub.state.pending_permission(tid))
+        self.assertEqual(req["title"], "flutter pub get")
+        self.assertIn("OUTSIDE the sandbox", req["detail"])
+        self.assertEqual([o["name"] for o in req["options"]], ["Allow", "Deny"])
+        self.assertIn("waiting for your approval", self.task(tid)["progress"]["message"])
+        with self.assertRaises(ValueError):
+            self.hub.state.answer_permission(tid, req["request_id"] + 1, 0)
+        await asyncio.to_thread(self.hub.state.answer_permission, tid, req["request_id"], 0, "tester")
+        with self.assertRaises(ValueError):  # one answer per question
+            self.hub.state.answer_permission(tid, req["request_id"], 1)
+        t = await self.until(lambda: self.done(tid), timeout=60)
+        self.assertEqual(t["status"], "succeeded", t["result"])
+        self.assertTrue(t["result"]["acp"])
+        self.assertIn("NOTES.md", t["result"]["git_status"])
+        log = "\n".join(self.hub.state.task_log(tid)["log_tail"])
+        self.assertIn("✅ Allow by tester", log)
+        self.assertIn("All tests passed", t["result"]["output_tail"])
+        done = [e["body"] for e in self.hub.store.events(tid) if e["type"] == "task.permission_done"]
+        self.assertEqual(done[0]["outcome"], "allowed")
+        self.assertIsNone(self.hub.state.pending_permission(tid))
+
+    async def test_permission_denied_from_the_hub(self):
+        self.spawn("mac-b", extra_env={"DECKHAND_ACP": "1"})
+        await self.registered("mac-b")
+        t = await asyncio.to_thread(self.hub.state.submit, "agent.run", {"repo": "demo", "prompt": "get packages"}, ALL)
+        req = await self.until(lambda: self.hub.state.pending_permission(t["task_id"]))
+        await asyncio.to_thread(self.hub.state.answer_permission, t["task_id"], req["request_id"], "deny", "tester")
+        t = await self.until(lambda: self.done(t["task_id"]), timeout=60)
+        self.assertNotIn("NOTES.md", t["result"]["git_status"])
+        self.assertIn("not allowed", t["result"]["output_tail"])
 
     async def test_hub_restart_mid_task_loses_nothing(self):
         self.spawn("w1")
@@ -717,6 +792,55 @@ class ControlUnit(unittest.TestCase):
                  {"type": 1, "components": [{"type": 4, "custom_id": k, "value": v}]} for k, v in fields.items()]}}
         self.panel.handle_interaction(d, self.bot.allowed)
         return self.rest.responses[-1]
+
+    def test_permission_message_buttons_and_answer(self):
+        online(self.state, "mac-b")
+        t = self.state.submit("agent.run", {"repo": "demo", "prompt": "x"}, ALL, origin={"via": "discord", "channel_id": "C7"})
+        tid = t["task_id"]
+        self.state.store.update_task(tid, status="running")
+        body = {"request_id": 3, "title": "flutter create app", "detail": "runs OUTSIDE the sandbox", "kind": "execute",
+                "options": [{"id": "allow", "name": "Allow", "kind": "allow_once"},
+                            {"id": "always", "name": "Always", "kind": "allow_always"},
+                            {"id": "deny", "name": "Deny", "kind": "reject_once"}], "timeout_s": 600}
+        self.state.handle_event("mac-b", {"type": "task.permission", "task_id": tid, **body})
+        self.bot._permission("task.permission", self.state.store.task(tid), body)
+        ch, payload, _ = self.rest.sent[-1]
+        self.assertEqual(ch, "C7")
+        self.assertIn("Approval needed", payload["content"])
+        self.assertIn("<@U1>", payload["content"])
+        self.assertEqual(payload["allowed_mentions"]["users"], ["U1"])
+        perm_ids = [i for i in self.ids(payload) if i.startswith("dh:perm:")]
+        self.assertEqual(perm_ids, [f"dh:perm:{tid}:3:{i}" for i in range(3)])
+        self.bot._permission("task.permission", self.state.store.task(tid), body)  # replay: no second post
+        self.assertEqual(len([s for s in self.rest.sent if "Approval needed" in s[1].get("content", "")]), 1)
+        rtype, data = self.click("perm:%s:3:1" % tid, user="stranger")
+        self.assertIn("can't use", data["content"])
+        rtype, data = self.click("perm:%s:3:1" % tid)
+        self.assertEqual(rtype, 7)
+        self.assertIn("**Always** sent to mac-b", data["content"])
+        out = [json.loads(r["cmd"]) for r in self.state.store.q("SELECT cmd FROM outbox WHERE worker_id='mac-b'")]
+        self.assertIn({"type": "permission.answer", "task_id": tid, "request_id": 3, "option_id": "always", "by": ""},
+                      [{**o, "by": ""} for o in out if o["type"] == "permission.answer"])
+        rtype, data = self.click("perm:%s:3:0" % tid)  # second click
+        self.assertIn("already answered", data["content"])
+        done = {"request_id": 3, "outcome": "allowed", "option": "Always", "by": "U1"}
+        self.state.handle_event("mac-b", {"type": "task.permission_done", "task_id": tid, **done})
+        self.bot._permission("task.permission_done", self.state.store.task(tid), done)
+        ch, mid, payload = self.rest.edits[-1]
+        self.assertEqual((ch, mid, payload["components"]), ("C7", str(self.rest.n), []))
+        self.assertIn("Allowed", payload["content"])
+        self.assertIsNone(self.state.pending_permission(tid))
+
+    def test_report_blocked_status_flags_the_task(self):
+        from hub.core import reported_blocked
+
+        self.assertEqual(reported_blocked("# Report\n**Status: blocked, nothing was built.**\n- x"), "blocked: nothing was built")
+        self.assertEqual(reported_blocked("## Status: done\nok"), "")
+        online(self.state, "mac-b")
+        t = self.state.submit("agent.run", {"repo": "demo", "prompt": "x"}, ALL)
+        self.state.handle_event("mac-b", {"type": "task.result", "task_id": t["task_id"], "status": "succeeded",
+                                          "result": {"ok": True, "report": "Status: blocked — no SDK"}})
+        self.assertIn("agent reports blocked", self.state.store.task(t["task_id"])["blocked_reason"])
 
     def test_run_flow_with_modal(self):
         online(self.state, "mac-b")

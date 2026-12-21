@@ -67,7 +67,7 @@ class Hub:
 
     # ---- outbox push -------------------------------------------------------------------------
     def _on_event(self, event: str, task: dict[str, Any], extra: dict[str, Any]) -> None:
-        if event in ("task.created", "task.dispatched", "task.cancelled") and task.get("worker_id"):
+        if event in ("task.created", "task.dispatched", "task.cancelled", "permission.answered") and task.get("worker_id"):
             self.push(task["worker_id"])
 
     def push(self, wid: str) -> None:

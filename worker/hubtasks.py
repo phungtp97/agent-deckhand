@@ -18,6 +18,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 import urllib.request
 from typing import Any, Awaitable, Callable
@@ -174,10 +175,58 @@ class HubToolbox:
             out_dir = _fresh_out_dir(repo_dir)
             prompt = f"{prompt}\n\n{REPORT_HINT}"
         mode = agent_mode(params.get("mode"))
-        cmd = build_agent_command(agent, agents[agent], prompt, model=params.get("model"), mode=mode, stream=agent in STREAMS)
         timeout = max(60, min(4 * 3600, int(params.get("timeout_s", 1800))))
-        return {"agent": agent, "repo_dir": repo_dir, "branch": branch, "cmd": cmd, "timeout_s": timeout, "out_dir": out_dir, "mode": mode, "stream": agent in STREAMS,
-                "log": os.path.join(self.logs_dir, f"{tid}.log"), "rc": os.path.join(self.logs_dir, f"{tid}.rc")}
+        base = os.path.join(self.logs_dir, tid)
+        acp = acp_command(agent, agents[agent]) if params.get("_acp") else None
+        if acp:
+            # Over ACP the agent's permission questions reach Discord instead of being auto-denied.
+            pf = f"{base}.prompt"
+            with open(pf, "w", encoding="utf-8") as f:
+                f.write(prompt)
+            approval = max(60, min(3600, int(params.get("approval_timeout_s") or os.environ.get("DECKHAND_APPROVAL_TIMEOUT") or 900)))
+            cmd = [sys.executable, "-u", ACPHOST, "--cmd", json.dumps(acp), "--cwd", repo_dir, "--mode", mode,
+                   "--prompt-file", pf, "--perm-base", base, "--perm-timeout", str(approval)]
+            if params.get("model"):
+                cmd += ["--model", str(params["model"])]
+            if agent != "agy":
+                for d in agent_dirs():
+                    cmd += ["--add-dir", d]
+        else:
+            cmd = build_agent_command(agent, agents[agent], prompt, model=params.get("model"), mode=mode, stream=agent in STREAMS)
+        return {"agent": agent, "repo_dir": repo_dir, "branch": branch, "cmd": cmd, "timeout_s": timeout, "out_dir": out_dir,
+                "mode": mode, "stream": (agent in STREAMS) and not acp, "acp": bool(acp), "perm_base": base,
+                "log": f"{base}.log", "rc": f"{base}.rc"}
+
+    # ---- approvals (ACP permission requests) ---------------------------------------------------
+    def answer_permission(self, tid: str, request_id: int, option_id: str, by: str = "") -> bool:
+        """Hand a Discord answer to the task's ACP host (it polls for this file)."""
+        base = os.path.join(self.logs_dir, tid)
+        req = _read_json_file(f"{base}.perm.json")
+        if not req or req.get("request_id") != request_id:
+            return False
+        if option_id not in [o.get("id") for o in req.get("options") or []]:
+            return False
+        tmp = f"{base}.perm.answer.json.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"request_id": request_id, "option_id": option_id, "by": by}, f)
+        os.replace(tmp, f"{base}.perm.answer.json")
+        return True
+
+    async def _poll_permissions(self, tid: str, base: str, emit, state: dict[str, Any]) -> None:
+        req = _read_json_file(f"{base}.perm.json")
+        if req and req.get("request_id") != state.get("req"):
+            state["req"] = req.get("request_id")
+            await emit("task.permission", task_id=tid, **{k: req.get(k) for k in
+                                                          ("request_id", "title", "detail", "kind", "options", "timeout_s")})
+        res = _read_json_file(f"{base}.perm.result.json")
+        if res:
+            await emit("task.permission_done", task_id=tid, **{k: res.get(k) for k in ("request_id", "outcome", "option", "by")})
+            try:
+                os.unlink(f"{base}.perm.result.json")
+            except OSError:
+                pass
+            if state.get("req") == res.get("request_id"):
+                state["req"] = None
 
     async def run_agent(self, tid: str, params: dict[str, Any], emit: Callable[..., Awaitable[None]], sleep,
                         adopt: bool = False) -> dict[str, Any]:
@@ -237,8 +286,11 @@ class HubToolbox:
         t0 = time.monotonic() - max(0.0, time.time() - spec.get("started_at", time.time()))
         last_prog = time.monotonic() - t0
         timed_out, rc = False, None
+        perm_state: dict[str, Any] = {}
         try:
             while True:
+                if spec.get("acp"):
+                    await self._poll_permissions(tid, spec["perm_base"], emit, perm_state)
                 pos, lines = _read_new(spec["log"], pos)
                 for ln in lines[-50:]:
                     safe = redact_secrets(ln, self.extra_secrets)[:500]
@@ -257,6 +309,8 @@ class HubToolbox:
                 elif not (tmux and _tmux_alive(tmux, session, env)):
                     rc = 1
                 if rc is not None:
+                    if spec.get("acp"):
+                        await self._poll_permissions(tid, spec["perm_base"], emit, perm_state)
                     pos, lines = _read_new(spec["log"], pos)
                     for ln in lines[-50:]:
                         safe = redact_secrets(ln, self.extra_secrets)[:500]
@@ -289,6 +343,7 @@ class HubToolbox:
             "ok": (not timed_out) and rc == 0 and not denied,
             "permission_denied": denied,
             "mode": spec.get("mode"),
+            "acp": bool(spec.get("acp")),
             "agent": spec["agent"],
             "branch": spec["branch"],
             "exit_code": -1 if timed_out else rc,
@@ -306,7 +361,8 @@ class HubToolbox:
         return os.path.join(self.logs_dir, f"{tid}.json")
 
     def _save_spec(self, tid: str, spec: dict[str, Any]) -> None:
-        keep = {k: spec.get(k) for k in ("agent", "repo_dir", "branch", "timeout_s", "out_dir", "mode", "log", "rc", "started_at")}
+        keep = {k: spec.get(k) for k in ("agent", "repo_dir", "branch", "timeout_s", "out_dir", "mode", "log", "rc", "started_at",
+                                         "acp", "perm_base")}
         tmp = self._spec_path(tid) + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(keep, f)
@@ -367,6 +423,48 @@ def upload_artifact(api_base: str, secret: str, wid: str, tid: str, path: str, t
         })
         with urllib.request.urlopen(req, timeout=timeout_s) as r:
             return json.loads(r.read().decode() or "{}")
+
+
+# ---- ACP: approvals through Discord ----------------------------------------------------------
+ACPHOST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "acphost.py")
+ACP_ADAPTERS = {"claude": "claude-code-acp", "codex": "codex-acp"}  # separate npm packages; used when installed
+
+
+def agent_dirs() -> list[str]:
+    """Folders the agent may use besides the repo: the Flutter SDK (it writes its cache there),
+    the Android SDK, and DECKHAND_AGENT_DIRS (':'-separated)."""
+    out: list[str] = []
+    fb = resolve_flutter_bin()
+    if fb:
+        out.append(os.path.dirname(os.path.dirname(os.path.realpath(fb))))
+    sdk = (resolve_android_sdk() or {}).get("sdk_root") or ""
+    if sdk:
+        out.append(os.path.realpath(sdk))
+    for d in (os.environ.get("DECKHAND_AGENT_DIRS") or "").split(":"):
+        if d.strip():
+            out.append(os.path.realpath(os.path.expanduser(d.strip())))
+    return [d for d in dict.fromkeys(out) if os.path.isdir(d)]
+
+
+def acp_command(agent: str, bin_path: str) -> list[str] | None:
+    """The agent's ACP server command, or None (then it runs in print mode). DECKHAND_ACP=0 turns ACP off."""
+    if os.environ.get("DECKHAND_ACP", "1") == "0":
+        return None
+    if agent == "agy":
+        cmd = [bin_path, "acp", "--sandbox"]
+        for d in agent_dirs():
+            cmd += ["--add-dir", d]
+        return cmd
+    adapter = shutil.which(ACP_ADAPTERS.get(agent, ""))
+    return [adapter] if adapter else None
+
+
+def _read_json_file(path: str) -> dict[str, Any] | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
 # ---- the command line the runner executes ---------------------------------------------------

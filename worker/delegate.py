@@ -36,11 +36,12 @@ def detect_coding_agents() -> dict[str, str]:
     return found
 
 
-AGENT_MODES = ("auto", "edits")
+AGENT_MODES = ("auto", "edits", "ask")
 
 
 def agent_mode(requested: str | None = None) -> str:
     """'auto': the CLI's own auto-approval (runs commands it judges safe). 'edits': file edits only.
+    'ask': every command asks first (only meaningful when approvals reach Discord over ACP).
 
     DECKHAND_AGENT_MODE=edits on a worker caps every run there at 'edits'."""
     cap = (os.environ.get("DECKHAND_AGENT_MODE") or "").strip().lower()
@@ -54,7 +55,7 @@ def build_agent_command(agent: str, bin_path: str, prompt: str, model: str | Non
                         stream: bool = False) -> list[str]:
     """Build a non-interactive command for the selected coding agent CLI."""
     ag = (agent or "").strip().lower()
-    auto = mode == "auto"
+    auto = mode == "auto"  # 'ask' can't prompt in print mode: it runs like 'edits'
     if ag == "agy":
         # agy's --print takes the prompt as its value; attach it with "=" so it
         # can't swallow the next flag or be read as one.

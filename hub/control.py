@@ -127,6 +127,33 @@ def task_components(t: dict[str, Any]) -> list[dict[str, Any]]:
     )
 
 
+def permission_view(t: dict[str, Any], req: dict[str, Any], mention: str = "") -> dict[str, Any]:
+    """The 🔐 question with one button per option the agent offered."""
+    icon = {"allow_once": "✅", "allow_always": "♾️", "reject_once": "⛔", "reject_always": "🚫"}
+    style = lambda k: SUCCESS if str(k).startswith("allow") else DANGER  # noqa: E731
+    mins = int((req.get("timeout_s") or 900) // 60)
+    text = (f"🔐 **Approval needed** {mention}\n`{t['task_id']}` · {t.get('repo') or t['kind']} · {t.get('worker_id')}\n"
+            f"**{str(req.get('title') or '?')[:300]}**"
+            + (f"\n> {str(req['detail'])[:500]}" if req.get("detail") else "")
+            + f"\n⏳ No answer in {mins} min = denied.")
+    btns = [button(str(o.get("name") or o.get("id"))[:60], f"perm:{t['task_id']}:{req['request_id']}:{i}",
+                   icon.get(str(o.get("kind")), "🔘"), style(o.get("kind")))
+            for i, o in enumerate((req.get("options") or [])[:5])]
+    v = view(text, rows(*btns, button("Log", f"tlog:{t['task_id']}", "📜")))
+    if mention:
+        v["allowed_mentions"] = {"parse": [], "users": [m.strip("<@>") for m in mention.split()]}
+    return v
+
+
+def permission_done_text(t: dict[str, Any], req: dict[str, Any] | None, body: dict[str, Any]) -> str:
+    title = str((req or {}).get("title") or "?")[:300]
+    out = body.get("outcome")
+    who = f" by {body['by']}" if body.get("by") else ""
+    head = {"allowed": f"✅ **Allowed**{who}", "denied": f"⛔ **Denied**{who}",
+            "timeout": "⏰ **No answer in time: denied**"}.get(str(out), f"🔐 {out}")
+    return f"{head} · `{t['task_id']}` · {t.get('repo') or t['kind']}\n{title}"
+
+
 # ---- the panel -----------------------------------------------------------------------------------
 class ControlPanel:
     def __init__(self, hub: HubState, rest, principal_fn: Callable[[], Any], restart_fn: Callable[[], None],
@@ -290,6 +317,9 @@ class ControlPanel:
                                             "placeholder": "empty = its own deckhand/<task> branch"}]},
                 {"type": 1, "components": [{"type": 4, "custom_id": "minutes", "label": "Time limit in minutes (optional)", "style": 1,
                                             "max_length": 3, "required": False, "placeholder": "30 (up to 240)"}]},
+                {"type": 1, "components": [{"type": 4, "custom_id": "mode", "label": "Mode: auto, edits or ask (optional)", "style": 1,
+                                            "max_length": 5, "required": False,
+                                            "placeholder": "auto = safe steps run, risky ones ask you here"}]},
             ],
         }
 
@@ -298,6 +328,11 @@ class ControlPanel:
         params: dict[str, Any] = {"repo": repo, "agent": agent, "prompt": prompt}
         if (fields.get("branch") or "").strip():
             params["branch"] = fields["branch"].strip()
+        mode = (fields.get("mode") or "").strip().lower()
+        if mode:
+            if mode not in ("auto", "edits", "ask"):
+                return self.run_agent(wid, repo, agent, "⛔ Mode must be auto, edits or ask.")
+            params["mode"] = mode
         mins = (fields.get("minutes") or "").strip()
         if mins:
             if not mins.isdigit() or not 1 <= int(mins) <= 240:
@@ -415,6 +450,7 @@ class ControlPanel:
         vals = [str(v) for v in vals]
         fields = {c.get("custom_id"): c.get("value") for row in (d.get("data") or {}).get("components") or []
                         for c in ([row.get("component")] if row.get("component") else row.get("components") or []) if c}
+        fields["__by"] = str(user.get("global_name") or user.get("username") or user.get("id") or "")
         action, _, arg = cid[len(PREFIX):].partition(":")
         if action == "task" and vals:
             action, arg = "t", str(vals[0])
@@ -482,6 +518,16 @@ class ControlPanel:
             except (PolicyError, PermissionError, NoWorker, ValueError) as e:
                 return self._update(iid, itok, self.task(arg, f"⛔ {e}"))
             return self._update(iid, itok, self.task(new["task_id"], f"🔁 Re-run of `{arg}` started."))
+        if action == "perm":
+            tid, rid, idx = (arg.split(":") + ["", "", ""])[:3]
+            try:
+                opt = self.hub.answer_permission(tid, int(rid), int(idx), by=str(fields.get("__by") or ""))
+            except (ValueError, TypeError) as e:
+                return self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, {"content": f"⚠️ {e}", "flags": EPHEMERAL})
+            t = self.hub.store.task(tid) or {"task_id": tid, "kind": ""}
+            req = self.hub.pending_permission(tid) or {}
+            return self._update(iid, itok, view(f"⏳ **{opt.get('name')}** sent to {t.get('worker_id')} · `{tid}`\n"
+                                                f"{str(req.get('title') or '')[:300]}"))
         if action == "tpush":
             t = self.hub.store.task(arg) or {}
             b = (t.get("result") or {}).get("branch", "")

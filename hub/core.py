@@ -5,6 +5,7 @@ Transport-free so tests drive it directly. All state goes through `Store` (SQLit
 from __future__ import annotations
 
 import hashlib
+import json
 import hmac
 import re
 import threading
@@ -57,6 +58,18 @@ def caps_changes(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, Any
     if old.get("tmux") and new.get("tmux") is False:
         out.append({"key": "agents", "level": "warn", "message": "🪟 tmux is gone: agents run without an attachable session"})
     return out
+
+
+_BLOCKED_RE = re.compile(r"^[#*_\s>-]*status\s*[:*_]*\s*\**\s*(blocked|not done|failed|incomplete)\b(.*)$", re.I | re.M)
+
+
+def reported_blocked(report: str | None) -> str:
+    """The agent's own 'Status: blocked …' line from REPORT.md (first lines only), or ''."""
+    m = _BLOCKED_RE.search("\n".join(str(report or "").splitlines()[:8]))
+    if not m:
+        return ""
+    rest = re.sub(r"[*_`]", "", m.group(2)).strip(" :,.-—")
+    return f"{m.group(1).lower()}" + (f": {rest[:200]}" if rest else "")
 
 
 class NoWorker(RuntimeError):
@@ -186,7 +199,7 @@ class HubState:
         running, finished = msg.get("running_tasks") or [], msg.get("finished_tasks") or []
         self._resume_tasks(wid, running, finished)
         return {"type": "welcome", "resumed": resumed, "worker_acked_seq": acked, "proof": proof(self.secret, "orch", cnonce),
-                "features": ["worker.alert"], "adopt": self.adoptable(wid, running, finished)}
+                "features": ["worker.alert", "permission"], "adopt": self.adoptable(wid, running, finished)}
 
     def adoptable(self, wid: str, running: list[str], finished: list[str]) -> list[dict[str, Any]]:
         """Agent runs on this worker that its new process doesn't know about (it restarted)."""
@@ -296,6 +309,18 @@ class HubState:
             arts = list(t.get("artifacts") or [])
             arts.append({k: msg.get(k) for k in ("kind", "name", "path", "url", "sha256", "size", "mime") if msg.get(k) is not None})
             upd["artifacts"] = arts
+        elif typ == "task.permission":
+            req = {k: body.get(k) for k in ("request_id", "title", "detail", "kind", "options", "timeout_s")}
+            prev = self.pending_permission(tid)
+            if prev and prev.get("request_id") == req["request_id"]:
+                return  # replayed after a worker restart: already asked
+            self.store.meta_set(f"perm:{tid}", json.dumps({**req, "asked_at": now}))
+            upd["progress"] = {"percent": None, "message": f"🔐 waiting for your approval: {str(req.get('title') or '')[:200]}"}
+        elif typ == "task.permission_done":
+            prev = self.pending_permission(tid)
+            if prev and prev.get("request_id") == body.get("request_id"):
+                self.store.meta_del(f"perm:{tid}")
+            upd["progress"] = {"percent": None, "message": f"🔐 {body.get('outcome')}: {str((prev or {}).get('title') or '')[:200]}"}
         elif typ == "task.result":
             st = msg.get("status", "failed")
             st = st if st in ("succeeded", "failed", "cancelled", "blocked_quota", "checkpointed") else "failed"
@@ -306,11 +331,40 @@ class HubState:
             upd.update(self._review_result({**t, **upd}))
         self.store.update_task(tid, **upd)
         fresh = self.store.task(tid)
-        self._notify(typ, fresh, line=msg.get("message"))
+        self._notify(typ, fresh, line=msg.get("message"), body=body)
         if upd.get("blocked_reason") and not t.get("blocked_reason"):
             self._notify("task.blocked", fresh)
         if typ == "task.result":
             self.assign_waiting()
+
+    # ---- approvals: an agent's permission question, answered from Discord (or MCP) -------------
+    def pending_permission(self, tid: str) -> dict[str, Any] | None:
+        raw = self.store.meta_get(f"perm:{tid}")
+        try:
+            return json.loads(raw) if raw else None
+        except ValueError:
+            return None
+
+    def answer_permission(self, tid: str, request_id: int, choice: int | str, by: str = "") -> dict[str, Any]:
+        """Send the chosen option to the worker. `choice` is an index into the options or an option id."""
+        t = self.store.task(tid)
+        req = self.pending_permission(tid)
+        if not t or not req or req.get("request_id") != request_id or t["status"] in TERMINAL:
+            raise ValueError("this question is no longer open")
+        if req.get("answered_by"):
+            raise ValueError(f"already answered by {req['answered_by']}")
+        opts = req.get("options") or []
+        opt = (opts[choice] if isinstance(choice, int) and 0 <= choice < len(opts)
+               else next((o for o in opts if o.get("id") == choice), None))
+        if not opt:
+            raise ValueError("unknown option")
+        with self.store.tx():
+            self.store.meta_set(f"perm:{tid}", json.dumps({**req, "answered_by": by or "someone", "answer": opt.get("name")}))
+            self.store.enqueue(t["worker_id"], {"type": "permission.answer", "task_id": tid, "request_id": request_id,
+                                                "option_id": opt["id"], "by": by})
+            self.store.add_event(tid, t["worker_id"], "permission.answered", {"request_id": request_id, "option": opt.get("name"), "by": by})
+        self._notify("permission.answered", self.store.task(tid))
+        return opt
 
     # ---- result review: guard refusals, repeated failures, claim cross-check -------------------
     def _review_result(self, t: dict[str, Any]) -> dict[str, Any]:
@@ -328,6 +382,9 @@ class HubState:
                 flags.append({"type": "failure_sig", "sig": sig})
                 if n >= 2:
                     out.update(blocked_reason=f"repeated failure ({n}x): {err[:200]}", blocked_at=time.time())
+        said = reported_blocked(res.get("report") if isinstance(res, dict) else "")
+        if said:
+            out.update(blocked_reason=f"agent reports blocked: {said}", blocked_at=time.time())
         mismatch = cross_check(t["kind"], res, self._log_text(t["task_id"]))
         if mismatch:
             flags.append({"type": "claim_mismatch", "detail": mismatch})

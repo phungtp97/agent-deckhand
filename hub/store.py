@@ -176,6 +176,9 @@ class Store:
     def meta_set(self, key: str, value: str) -> None:
         self.x("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
+    def meta_del(self, key: str) -> None:
+        self.x("DELETE FROM meta WHERE key=?", (key,))
+
     # ---- workers -----------------------------------------------------------------------------
     def worker(self, wid: str) -> dict[str, Any] | None:
         return self.one("SELECT * FROM workers WHERE worker_id=?", (wid,))
