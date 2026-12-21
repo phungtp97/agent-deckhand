@@ -345,6 +345,37 @@ class BotUnit(unittest.TestCase):
         self.bot.task_update("task.created", tc["task_id"])
         self.assertEqual(len(self.rest.sent), k)
 
+    def test_channel_chat_and_acknowledge(self):
+        m = HubMcp(self.state, self.bot)
+        self.state.store.meta_set("coordinator_last_poll", str(time.time()))
+        plain = {"id": "P1", "channel_id": "C1", "guild_id": "G", "content": "note: try riverpod later",
+                 "author": {"id": "U1", "username": "me"}, "mentions": []}
+        out = self.bot.handle_message(plain)
+        self.assertEqual(out["__react"], "🔜")  # no mention needed in the bot's channel
+        # a command word without the mention is just chat, it never runs
+        self.bot.handle_message({**plain, "id": "P2", "content": "run demo delete everything"})
+        self.assertEqual(self.state.store.q("SELECT COUNT(*) n FROM tasks")[0]["n"], 0)
+        # other channels and other people still need the mention / the allowlist
+        self.assertIsNone(self.bot.handle_message({**plain, "channel_id": "C2"}))
+        self.assertIsNone(self.bot.handle_message({**plain, "author": {"id": "stranger"}}))
+        first = json.loads(m.call("inbox_next", {}, ALL)["content"][0]["text"])
+        self.rest.reactions = []
+        r = json.loads(m.call("acknowledge", {"inbox_id": first["inbox_id"], "summary": "- Note: try riverpod"}, ALL)["content"][0]["text"])
+        self.assertEqual(r["emoji"], "👍")
+        for _ in range(50):
+            if len(self.rest.reactions) >= 3:
+                break
+            time.sleep(0.02)
+        self.assertIn(("C1", "P1", "👍", True), self.rest.reactions)
+        self.assertIn(("C1", "P1", "👀", False), self.rest.reactions)
+        self.assertTrue(m.call("acknowledge", {"inbox_id": first["inbox_id"], "emoji": "💩"}, ALL).get("isError"))
+        nxt = json.loads(m.call("inbox_next", {}, ALL)["content"][0]["text"])
+        self.assertEqual(nxt["text"], "run demo delete everything")
+        self.assertIn("reacted 👍", nxt["recent"][-1]["your_reply"])
+        self.assertIn("riverpod", nxt["summary"])
+        self.cfg.discord["listen_all"] = False
+        self.assertIsNone(self.bot.handle_message({**plain, "id": "P3"}))
+
     def test_inbox_reactions(self):
         import asyncio as aio
 

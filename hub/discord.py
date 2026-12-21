@@ -251,8 +251,17 @@ class DiscordHubBot(Notifier):
         if str(a.get("id")) not in self.allowed:
             return False
         dm = not msg.get("guild_id")
-        mentioned = any(str(m.get("id")) == self.me for m in msg.get("mentions") or [])
-        return dm or mentioned
+        return dm or self.mentioned(msg) or self.channel_chat(msg)
+
+    def mentioned(self, msg: dict[str, Any]) -> bool:
+        return any(str(m.get("id")) == self.me for m in msg.get("mentions") or [])
+
+    def channel_chat(self, msg: dict[str, Any]) -> bool:
+        """A plain message in the bot's own channel: it goes to the coordinator without an @mention
+        (`"listen_all": false` in the hub's discord config turns this off)."""
+        listen = (self.hub.cfg.discord or {}).get("listen_all", True)
+        return bool(listen) and bool(msg.get("guild_id")) and str(msg.get("channel_id")) == str(self.channel_id) \
+            and bool((msg.get("content") or "").strip() or msg.get("attachments"))
 
     def strip_mention(self, content: str) -> str:
         return re.sub(rf"<@!?{re.escape(self.me)}>", "", content or "").strip()
@@ -263,7 +272,14 @@ class DiscordHubBot(Notifier):
             return None
         ch, mid = str(msg.get("channel_id")), str(msg.get("id"))
         author = msg.get("author") or {}
-        c = parse_command(self.strip_mention(msg.get("content", "")))
+        text = self.strip_mention(msg.get("content", ""))
+        names = [str(a.get("filename") or "") for a in msg.get("attachments") or []]
+        if names:
+            text = (text + "\n" if text else "") + "[attached: " + ", ".join(n for n in names if n) + "]"
+        if msg.get("guild_id") and not self.mentioned(msg):
+            c = {"cmd": "inbox", "text": text}  # channel chat: commands need an @mention, so nothing runs by accident
+        else:
+            c = parse_command(text)
         p = self.hub.cfg.discord_principal()
         cmd = c["cmd"]
         if cmd == "help":
@@ -327,6 +343,20 @@ class DiscordHubBot(Notifier):
             note = f"The coordinator last checked {_ago(last)} ago; it may be asleep. Your message stays in the inbox."
         # 🔜 on your message = queued for the coordinator; it turns into 👀 when the coordinator picks it up.
         return {"__react": QUEUED, "__note": note, "__fallback": f"📨 Got it (#{iid}), queued for the coordinator. {note}".strip()}
+
+    def acknowledge(self, row: dict[str, Any], emoji: str) -> None:
+        """The coordinator read a message that needs no answer: 👀/🔜 → its emoji, no words."""
+        ch, mid = row.get("channel_id"), row.get("message_id")
+        if row.get("source") != "discord" or not ch or not mid:
+            return
+
+        def swap():
+            for e, add in ((emoji, True), (SEEN, False), (QUEUED, False)):
+                try:
+                    self.rest.react(ch, mid, e, add=add)
+                except Exception as ex:
+                    print(json.dumps({"event": "discord_react_error", "error": repr(ex)[:200]}), file=sys.stderr, flush=True)
+        threading.Thread(target=swap, daemon=True).start()
 
     def claimed(self, row: dict[str, Any]) -> None:
         """The coordinator took an inbox message: 🔜 → 👀 on the original message."""

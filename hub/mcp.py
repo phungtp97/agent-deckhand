@@ -25,6 +25,7 @@ from hub.store import TERMINAL
 from worker.tools import MCP_TOOLS as WORKER_TOOLS
 
 SECRET_RE = re.compile(r"dh[ksj]_[A-Za-z0-9_-]{16,}|[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|-----BEGIN [A-Z ]*PRIVATE KEY")
+ACK_EMOJI = ("👍", "✅", "📝", "👌")
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SKIP_WORKER_TOOLS = {"task_status", "dashboard_view"}  # the hub has its own task_status
 
@@ -71,6 +72,20 @@ HUB_TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["text"],
+        },
+    },
+    {
+        "name": "acknowledge",
+        "description": "Close a message that needs no answer: a note to keep, an unfinished thought, small talk. The bot "
+        "reacts with an emoji (👍 by default) instead of a reply. Optionally update the conversation summary in the same call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "inbox_id": {"type": "integer"},
+                "emoji": {"type": "string", "enum": list(ACK_EMOJI), "default": "👍"},
+                "summary": {"type": "string", "maxLength": 1500, "description": "Same as reply(summary=…)."},
+            },
+            "required": ["inbox_id"],
         },
     },
     {
@@ -198,6 +213,20 @@ class Notifier:
     def claimed(self, row: dict[str, Any]) -> None:
         """An inbox message was taken by the coordinator (the bot marks it 👀)."""
 
+    def acknowledge(self, row: dict[str, Any], emoji: str) -> None:
+        """A message that needs no answer (the bot reacts with `emoji`)."""
+
+
+def _check_summary(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    summary = str(raw).strip()
+    if len(summary) > 1500:
+        raise ValueError("summary: at most 1500 characters; keep it to short bullets")
+    if SECRET_RE.search(summary):
+        raise ValueError("summary: looks like it contains a token or key; never store secrets in it")
+    return summary
+
 
 def text_result(data: Any, is_error: bool = False) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, default=str)}], "isError": is_error}
@@ -310,13 +339,7 @@ class HubMcp:
             if bad and type(self.notifier) is not Notifier:
                 raise ValueError(f"show: unknown card {bad} (task:<id> and worker:<id> must exist); allowed: "
                                  "task:<task_id>, worker:<worker_id>, workers, tasks, blocked, run, control")
-            summary = a.get("summary")
-            if summary is not None:
-                summary = str(summary).strip()
-                if len(summary) > 1500:
-                    raise ValueError("summary: at most 1500 characters; keep it to short bullets")
-                if SECRET_RE.search(summary):
-                    raise ValueError("summary: looks like it contains a token or key; never store secrets in it")
+            summary = _check_summary(a.get("summary"))
             out = self.notifier.reply(inbox, str(a["text"]), files, show)
             if summary is not None:
                 st.context_set((inbox or {}).get("channel_id") or "", summary, p.name)
@@ -326,6 +349,21 @@ class HubMcp:
                 if not inbox.get("replied_at"):
                     st.latency("coordinator_reply_s", time.time() - inbox["created_at"], f"inbox:{inbox['id']}")
             return {"ok": True, **out}
+        if name == "acknowledge":
+            inbox = st.inbox_get(int(a["inbox_id"]))
+            if not inbox:
+                raise KeyError(f"inbox {a['inbox_id']}")
+            emoji = str(a.get("emoji") or "👍")
+            if emoji not in ACK_EMOJI:
+                raise ValueError(f"emoji: one of {' '.join(ACK_EMOJI)}")
+            summary = _check_summary(a.get("summary"))
+            self.notifier.acknowledge(inbox, emoji)
+            st.add_event(None, None, "ack", {"inbox_id": inbox["id"], "emoji": emoji, "by": p.name})
+            if not inbox.get("replied_at"):
+                st.x("UPDATE inbox SET replied_at=? WHERE id=?", (time.time(), inbox["id"]))
+            if summary is not None:
+                st.context_set(inbox.get("channel_id") or "", summary, p.name)
+            return {"ok": True, "acknowledged": inbox["id"], "emoji": emoji}
         if name == "run":
             params = {k: a[k] for k in ("repo", "prompt", "agent", "branch", "model", "timeout_s", "mode") if a.get(k) is not None}
             params.setdefault("agent", "agy")

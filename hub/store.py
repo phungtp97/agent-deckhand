@@ -248,6 +248,10 @@ class Store:
                           (r["id"],))
             body = (ev or {}).get("body") or {}  # JSON columns come back parsed
             reply = str(body.get("text", "")) if isinstance(body, dict) else ""
+            if not reply:
+                ack = self.one("SELECT body FROM events WHERE type='ack' AND json_extract(body,'$.inbox_id')=? LIMIT 1", (r["id"],))
+                if ack:
+                    reply = f"(no answer, reacted {(ack.get('body') or {}).get('emoji', '👍')})"
             out.append({"inbox_id": r["id"], "from": r["author_name"], "text": r["content"][:800], "at": r["created_at"],
                         "your_reply": reply[:800]})
         return out
