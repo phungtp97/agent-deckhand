@@ -41,6 +41,24 @@ def proof(secret: str, *parts: str) -> str:
     return hmac.new(secret.encode(), "|".join(parts).encode(), hashlib.sha256).hexdigest()
 
 
+def caps_changes(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, Any]]:
+    """Alerts the hub can derive by itself when a worker registers again."""
+    if not old:
+        return []
+    out = []
+    ov, nv = old.get("deckhand_version"), new.get("deckhand_version")
+    if ov and nv and ov != nv:
+        out.append({"key": "version", "level": "info", "message": f"⬆️ now runs `{nv}` (was `{ov}`)"})
+    oa, na = set(old.get("coding_agents") or []), set(new.get("coding_agents") or [])
+    if na - oa:
+        out.append({"key": "agents", "level": "info", "message": f"🤖 new agent available: {', '.join(sorted(na - oa))}"})
+    if oa - na:
+        out.append({"key": "agents", "level": "warn", "message": f"🤖 agent no longer found: {', '.join(sorted(oa - na))}"})
+    if old.get("tmux") and new.get("tmux") is False:
+        out.append({"key": "agents", "level": "warn", "message": "🪟 tmux is gone: agents run without an attachable session"})
+    return out
+
+
 class NoWorker(RuntimeError):
     pass
 
@@ -161,7 +179,8 @@ class HubState:
             fields.update(session_id=sid, last_seq=0)
         self.store.upsert_worker(wid, **fields)
         self._resume_tasks(wid, msg.get("running_tasks") or [], msg.get("finished_tasks") or [])
-        return {"type": "welcome", "resumed": resumed, "worker_acked_seq": acked, "proof": proof(self.secret, "orch", cnonce)}
+        return {"type": "welcome", "resumed": resumed, "worker_acked_seq": acked, "proof": proof(self.secret, "orch", cnonce),
+                "features": ["worker.alert"]}
 
     def _resume_tasks(self, wid: str, running: list[str], finished: list[str]) -> None:
         """A worker came back: tasks it no longer knows about are resent; resuming ones run again."""
@@ -211,9 +230,16 @@ class HubState:
 
         if typ == "register":
             caps = msg.get("capabilities") or {}
+            for a in caps_changes(w.get("caps") or {}, caps):
+                self.store.add_event(None, wid, "worker.alert", a)
+                self._notify("worker.alert", None, worker_id=wid, alert=a)
             self.store.upsert_worker(wid, caps=caps, online=1, last_seen=now, resources=caps.get("resources") or {})
             self._notify("worker.online", None, worker_id=wid)
             self.assign_waiting()
+        elif typ == "worker.alert":
+            a = {k: msg.get(k) for k in ("key", "level", "message")}
+            self.store.add_event(None, wid, "worker.alert", a)
+            self._notify("worker.alert", None, worker_id=wid, alert=a)
         elif typ == "status.sync":
             self.store.upsert_worker(wid, resources=msg.get("resources") or {}, running=msg.get("running_tasks") or [])
             for tid in msg.get("running_tasks") or []:

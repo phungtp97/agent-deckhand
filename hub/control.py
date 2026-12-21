@@ -530,11 +530,31 @@ class AlertWatch:
     """Posts by itself: worker offline > 10 min and back, low disk, new hub version."""
 
     def __init__(self, hub: HubState, post: Callable[[str, list[dict[str, Any]] | None], Any],
-                 offline_after_s: int = 600, update_every_s: int = 6 * 3600):
+                 offline_after_s: int = 600, update_every_s: int = 6 * 3600, off: list[str] | None = None,
+                 repeat_after_s: int = 600):
         self.hub = hub
         self.post = post
+        self.off = set(off or [])
+        self.repeat_after_s = repeat_after_s
         self.offline_after_s = offline_after_s
         self.update_every_s = update_every_s
+
+    def worker_alert(self, wid: str, a: dict[str, Any]) -> bool:
+        """An alert a worker sent (or the hub derived from its capabilities). Returns True when posted."""
+        key = str(a.get("key") or "other")
+        if key.split(":")[0] in self.off:
+            return False
+        msg = str(a.get("message") or "")
+        st = self.hub.store
+        mk = f"alertmsg:{wid}:{key}"
+        prev = st.meta_get(mk, "") or ""
+        last_msg, _, last_ts = prev.rpartition("|")
+        if last_msg == msg and time.time() - float(last_ts or 0) < self.repeat_after_s:
+            return False  # same thing again too soon
+        st.meta_set(mk, f"{msg}|{time.time()}")
+        self.post(f"{'⚠️' if a.get('level') == 'warn' else 'ℹ️'} **{wid}** · {msg}"[:1990],
+                  rows(button("Worker", f"w:{wid}", "🖥️", PRIMARY), button("Control panel", "home", "🎛️")))
+        return True
 
     def _once(self, key: str, value: str) -> bool:
         """True the first time `key` takes `value` (remembered across restarts)."""
@@ -551,20 +571,22 @@ class AlertWatch:
         for w in self.hub.workers_view():
             wid = w["worker_id"]
             off_key = f"offline:{wid}"
-            if not w["online"] and w["last_seen"] and now - float(w["last_seen"]) > self.offline_after_s:
+            if "offline" in self.off:
+                pass
+            elif not w["online"] and w["last_seen"] and now - float(w["last_seen"]) > self.offline_after_s:
                 if self._once(off_key, str(int(float(w["last_seen"])))):
                     sent.append(f"⚫ **{wid}** has been offline since {ago(w['last_seen'])}. Tasks for it wait or go to another worker.")
             elif w["online"] and st.meta_get(f"alert:{off_key}", ""):
                 st.meta_set(f"alert:{off_key}", "")
                 sent.append(f"🟢 **{wid}** is back online.")
             free = (w["resources"] or {}).get("disk_free_gib")
-            if w["online"] and free is not None and float(free) < 5 and self._once(f"wdisk:{wid}", time.strftime("%Y-%m-%d")):
+            if "disk" not in self.off and w["online"] and free is not None and float(free) < 5 and self._once(f"wdisk:{wid}", time.strftime("%Y-%m-%d")):
                 sent.append(f"💾 **{wid}** is low on disk: {free} GiB free. Try 🧹 **Cleanup** in the panel.")
         du = shutil.disk_usage(self.hub.cfg.data_dir)
-        if (du.free < 2 * 2**30 or du.free / max(du.total, 1) < 0.1) and self._once("hubdisk", time.strftime("%Y-%m-%d")):
+        if "disk" not in self.off and (du.free < 2 * 2**30 or du.free / max(du.total, 1) < 0.1) and self._once("hubdisk", time.strftime("%Y-%m-%d")):
             sent.append(f"💾 The hub is low on disk: {du.free / 2**30:.1f} GiB free. Try 🧹 **Clean artifacts**.")
         last = float(st.meta_get("alert:update_checked", "0") or 0)
-        if now - last > self.update_every_s:
+        if "update" not in self.off and now - last > self.update_every_s:
             st.meta_set("alert:update_checked", str(now))
             try:
                 from hub import selfupdate

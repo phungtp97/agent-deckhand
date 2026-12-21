@@ -112,7 +112,23 @@ The bot also posts alerts by itself:
 - low disk on the hub or on a worker;
 - a new hub version, checked every 6 h.
 
-Turn alerts off with `"alerts": false` in the `discord` section of `hub.json`.
+Workers report what only they can see:
+- 📱 an Android device connected or disconnected, or waiting for "Allow USB debugging";
+- 🔋 unplugged, battery below 20 %, charging again;
+- 😴 the machine was asleep, reported on wake;
+- 🔥 CPU limited by heat, and back to normal;
+- 💥 restarted after an unexpected exit;
+- 🔑 a coding agent failed because it is not signed in.
+
+The hub also reports when a worker comes back on a new version, or gains or loses an agent or tmux.
+
+The same alert is not repeated within 10 minutes.
+
+Turn every alert off with `"alerts": false` in the `discord` section of `hub.json`.
+
+Turn off some kinds only with `"alerts": {"off": ["battery", "sleep"]}`. The kinds are:
+- from the hub: `offline`, `disk`, `update`;
+- from workers: `android`, `adb_unauth`, `battery`, `sleep`, `thermal`, `crash`, `agent_auth`, `version`, `agents`.
 
 **A running agent**
 

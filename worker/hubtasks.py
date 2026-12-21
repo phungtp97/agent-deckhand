@@ -106,6 +106,7 @@ class HubToolbox:
             "flutter": bool(resolve_flutter_bin()),
             "repos": sorted(set(repos) | set(self.allowlist.allowed)),
             "open_workspace": bool(self.allowlist.open_workspace),
+            "deckhand_version": _deckhand_version(),
         }
 
     # ---- tool.call ---------------------------------------------------------------------------
@@ -243,7 +244,11 @@ class HubToolbox:
             if timed_out or rc is None:
                 _stop(tmux, session, env, proc, keep_shell=False)
         diff_stat, git_status = await _to_thread(_git_summary, spec["repo_dir"], self.extra_secrets)
+        from worker.watch import auth_problem
+
+        auth = "" if (not timed_out and rc == 0) else auth_problem("\n".join(tail))
         return {
+            "auth_problem": auth,
             "ok": (not timed_out) and rc == 0,
             "agent": spec["agent"],
             "branch": spec["branch"],
@@ -259,6 +264,15 @@ class HubToolbox:
     def cancel_agent(self, tid: str) -> None:
         tmux = shutil.which("tmux")
         _stop(tmux, f"dh-{tid}", clean_env(), None, keep_shell=False)
+
+
+def _deckhand_version() -> str:
+    try:
+        from hub import selfupdate
+
+        return selfupdate.version()
+    except Exception:
+        return ""
 
 
 # ---- artifact upload -----------------------------------------------------------------------

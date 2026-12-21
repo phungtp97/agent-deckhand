@@ -275,6 +275,7 @@ def git_repo(path: str) -> None:
 
 FAKE_AGY = """#!/bin/bash
 echo "fake agy: $*"
+if [ -n "$FAKE_AUTH" ]; then echo "Error: not logged in. Run agy login first."; exit 1; fi
 for i in 1 2 3; do echo "step $i"; sleep 0.3; done
 echo "edit" >> NOTES.md
 echo "All tests passed"
@@ -381,6 +382,18 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
 
         p = ControlPanel(self.hub.state, None, lambda: ALL, lambda: None)
         self.assertIn("✏️ **demo**", p.render_result("mac-b", "repos", out["repos"])["content"])
+
+    async def test_agent_auth_alert(self):
+        self.spawn("mac-b", extra_env={"FAKE_AUTH": "1"})
+        await self.registered("mac-b")
+        seen = []
+        self.hub.state.listeners.append(lambda ev, t, extra: seen.append(extra.get("alert")) if ev == "worker.alert" else None)
+        t = await asyncio.to_thread(self.hub.state.submit, "agent.run", {"repo": "demo", "prompt": "x"}, ALL)
+        t = await self.until(lambda: self.done(t["task_id"]))
+        self.assertEqual(t["status"], "failed")
+        self.assertIn("not logged in", t["result"]["auth_problem"])
+        a = await self.until(lambda: next((x for x in seen if x and str(x.get("key")).startswith("agent_auth")), None))
+        self.assertIn("not signed in", a["message"])
 
     async def test_agent_run_tool_call_and_guards(self):
         self.spawn("mac-b")
@@ -673,4 +686,104 @@ class ControlUnit(unittest.TestCase):
         self.bot.task_update("task.created", t["task_id"])
         comps = self.rest.sent[-1][1]["components"]
         self.assertIn("dh:tlog:" + t["task_id"], self.ids({"components": comps}))
+
+
+class WatchUnit(unittest.TestCase):
+    """Worker-side alert detection (worker/watch.py) and hub-side handling."""
+
+    def setUp(self):
+        from worker import watch
+
+        self.watch_mod = watch
+        self.tmp = tempfile.mkdtemp()
+        self.w = watch.WorkerWatch(self.tmp, "mac-b")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_auth_problem(self):
+        f = self.watch_mod.auth_problem
+        self.assertIn("not logged in", f("step 1\nError: You are not logged in.\n"))
+        self.assertIn("login", f("please run `codex login` to continue"))
+        self.assertEqual(f("All tests passed\nexit 1"), "")
+
+    def test_crash_marker(self):
+        self.assertEqual(self.w.started(), [])
+        w2 = self.watch_mod.WorkerWatch(self.tmp, "mac-b")  # previous run never exited cleanly
+        self.assertEqual(w2.started()[0]["key"], "crash")
+        w2.clean_exit()
+        self.assertEqual(self.watch_mod.WorkerWatch(self.tmp, "mac-b").started(), [])
+
+    def test_android_changes(self):
+        import worker.android as wa
+
+        seq = iter([{"devices": []}, {"devices": [{"id": "R58", "state": "unauthorized"}]},
+                    {"devices": [{"id": "R58", "state": "device"}]}, {"devices": []}])
+        orig = wa.list_android_devices
+        wa.list_android_devices = lambda: next(seq)
+        try:
+            self.assertEqual(self.w._android(), [])  # baseline
+            self.assertEqual(self.w._android()[0]["key"], "adb_unauth")
+            self.assertIn("connected", self.w._android()[0]["message"])
+            self.assertIn("disconnected", self.w._android()[0]["message"])
+        finally:
+            wa.list_android_devices = orig
+
+    def test_battery(self):
+        from collections import namedtuple
+
+        B = namedtuple("B", "percent secsleft power_plugged")
+        seq = iter([B(90, -2, True), B(85, 9000, False), B(15, 1800, False), B(14, 1700, False), B(16, -2, True)])
+        orig = self.watch_mod.psutil.sensors_battery
+        self.watch_mod.psutil.sensors_battery = lambda: next(seq)
+        try:
+            self.assertEqual(self.w._battery(), [])
+            self.assertIn("unplugged", self.w._battery()[0]["message"])
+            low = self.w._battery()
+            self.assertEqual((low[0]["key"], low[0]["level"]), ("battery", "warn"))
+            self.assertEqual(self.w._battery(), [])  # still low: no repeat
+            self.assertIn("charging", self.w._battery()[0]["message"])
+        finally:
+            self.watch_mod.psutil.sensors_battery = orig
+
+    def test_sleep_and_thermal(self):
+        self.w.last_wall -= 1800  # wall clock moved 30 min, monotonic did not
+        self.assertIn("asleep for 30 min", self.w._sleep()[0]["message"])
+        self.assertEqual(self.w._sleep(), [])
+
+        class R:
+            stdout = "CPU_Speed_Limit = 70"
+
+        orig_run, orig_sys = self.watch_mod.subprocess.run, self.watch_mod.platform.system
+        self.watch_mod.subprocess.run = lambda *a, **k: R()
+        self.watch_mod.platform.system = lambda: "Darwin"
+        try:
+            self.assertEqual(self.w._thermal(), [])  # one reading is a spike
+            self.assertIn("hot", self.w._thermal()[0]["message"])
+            R.stdout = "CPU_Speed_Limit = 100"
+            self.assertIn("normal", self.w._thermal()[0]["message"])
+        finally:
+            self.watch_mod.subprocess.run, self.watch_mod.platform.system = orig_run, orig_sys
+
+    def test_hub_side(self):
+        from hub.control import AlertWatch
+        from hub.core import caps_changes
+
+        ch = caps_changes({"deckhand_version": "a", "coding_agents": ["agy"]},
+                          {"deckhand_version": "b", "coding_agents": ["agy", "codex"]})
+        self.assertEqual([c["key"] for c in ch], ["version", "agents"])
+        self.assertEqual(caps_changes({}, {"deckhand_version": "b"}), [])
+        st = HubState(cfg_for(self.tmp), Store(":memory:"), SECRET)
+        posted = []
+        aw = AlertWatch(st, lambda text, comps: posted.append(text), off=["battery"])
+        a = {"key": "android", "level": "info", "message": "📱 connected"}
+        self.assertTrue(aw.worker_alert("mac-b", a))
+        self.assertFalse(aw.worker_alert("mac-b", a))  # duplicate within 10 min
+        self.assertFalse(aw.worker_alert("mac-b", {"key": "battery", "message": "low"}))  # switched off
+        self.assertIn("mac-b", posted[0])
+        online(st, "mac-b")
+        seen = []
+        st.listeners.append(lambda ev, t, extra: seen.append(extra) if ev == "worker.alert" else None)
+        st.handle_event("mac-b", {"type": "worker.alert", "seq": 1, "key": "sleep", "level": "info", "message": "😴 slept"})
+        self.assertEqual(seen[0]["alert"]["key"], "sleep")
 

@@ -142,7 +142,9 @@ class DiscordHubBot(Notifier):
         self.restart_pending = False
         self.restart = lambda: os.kill(os.getpid(), signal.SIGTERM)  # the service manager starts us again
         self.panel = ControlPanel(hub, rest, hub.cfg.discord_principal, lambda: self.restart())
-        self.alerts = AlertWatch(hub, self._post_alert) if (hub.cfg.discord or {}).get("alerts", True) else None
+        acfg = (hub.cfg.discord or {}).get("alerts", True)
+        self.alerts = (AlertWatch(hub, self._post_alert, off=(acfg.get("off") if isinstance(acfg, dict) else None))
+                       if acfg else None)
         hub.listeners.append(self._on_hub_event)
 
     # ---- Notifier ----------------------------------------------------------------------------
@@ -292,9 +294,18 @@ class DiscordHubBot(Notifier):
 
     # ---- hub events → Discord ----------------------------------------------------------------
     def _on_hub_event(self, event: str, task: dict[str, Any], extra: dict[str, Any]) -> None:
+        if event == "worker.alert" and self.alerts:
+            threading.Thread(target=self._worker_alert, args=(extra.get("worker_id"), extra.get("alert") or {}), daemon=True).start()
+            return
         if not task or not self.loop:
             return
         self.loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self._task_update(event, task)))
+
+    def _worker_alert(self, wid: str, a: dict[str, Any]) -> None:
+        try:
+            self.alerts.worker_alert(wid, a)
+        except Exception as e:
+            print(json.dumps({"event": "alert_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
 
     async def _task_update(self, event: str, task: dict[str, Any]) -> None:
         try:

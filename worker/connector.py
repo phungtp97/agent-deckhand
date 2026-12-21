@@ -178,6 +178,10 @@ class Worker:
         self.state_dir = state_dir
         os.makedirs(state_dir, exist_ok=True)
         self.state_path = os.path.join(state_dir, f"{worker_id}.session.json")
+        from worker.watch import WorkerWatch
+
+        self.watch = WorkerWatch(state_dir, worker_id)
+        self.alerts_on = False
         st = {}
         try:
             st = json.load(open(self.state_path, encoding="utf-8"))
@@ -337,6 +341,7 @@ class Worker:
 
     # ---- connection loop ------------------------------------------------------------------------
     async def run(self):
+        asyncio.create_task(self._watch_loop())
         backoff = 0.5
         ip_idx = 0
         while not self.stop.is_set():
@@ -397,6 +402,7 @@ class Worker:
             )
         )
         wl = json.loads(await ws.recv())
+        self.alerts_on = "worker.alert" in (wl.get("features") or [])
         if wl.get("type") != "welcome" or not hmac.compare_digest(
             wl.get("proof", ""), proof(self.secret, "orch", cnonce)
         ):
@@ -440,6 +446,20 @@ class Worker:
         finally:
             hb.cancel()
             self.ws = None
+
+    async def _watch_loop(self, every_s: float = 30.0):
+        """Startup + periodic WorkerWatch checks; alerts go out as `worker.alert` (only to a hub that wants them)."""
+        first = True
+        while not self.stop.is_set():
+            if self.alerts_on:
+                try:
+                    found = await asyncio.to_thread(self.watch.started if first else self.watch.check)
+                    first = False
+                    for a in found:
+                        await self.emit("worker.alert", **a)
+                except Exception as e:
+                    await self.log("warn", f"watch check failed: {type(e).__name__}")
+            await asyncio.sleep(every_s if not first else 2.0)
 
     async def _heartbeat(self):
         last_wall = time.time()
@@ -648,6 +668,10 @@ class Worker:
                 result = await self.toolbox.run_agent(tid, params, self.emit, asyncio.sleep)
                 if not result.get("ok"):
                     status = "failed"
+                if result.get("auth_problem") and self.alerts_on:
+                    await self.emit("worker.alert", key=f"agent_auth:{result.get('agent')}", level="warn",
+                                    message=f"🔑 `{result.get('agent')}` is not signed in on this machine: "
+                                            f"{result['auth_problem']}. Sign in there, then 🔁 Re-run `{tid}`.")
             elif kind == "worker.control":
                 result = await asyncio.to_thread(self.toolbox.control, params.get("action", ""))
                 if result.get("error"):
@@ -669,6 +693,7 @@ class Worker:
         await self.emit("task.result", task_id=tid, status=status, result=result)
         if kind == "worker.control" and isinstance(result, dict) and result.get("restart"):
             await self.log("info", "restarting to load the updated code")
+            self.watch.clean_exit()
             await asyncio.sleep(3)  # let the result reach the hub; the service manager starts us again
             os._exit(0)
 
@@ -713,6 +738,7 @@ class Worker:
         return {"stopped": bool(pr)}
 
     def shutdown(self):
+        self.watch.clean_exit()
         for sid in list(self.streamers):
             self._stream_stop(sid)
         self.mcp.close()
