@@ -42,7 +42,14 @@ def _reply_to(ref: dict[str, Any] | None, me: str) -> str:
                        "text": text.strip()[:800], "task_id": m.group(0) if m else ""}, ensure_ascii=False)
 
 
-QUEUED, SEEN = "🔜", "👀"  # reactions on a message for the coordinator: queued, then picked up
+QUEUED, SEEN = "🔜", "👀"
+WORKING_LINES = 6
+
+
+def working_text(w: dict[str, Any]) -> str:
+    secs = max(0, round(time.time() - w["start"]))
+    lines = "\n".join(f"-# {x}" for x in w["lines"])
+    return f"💭 Working on it… {secs}s\n{lines}"[:1990]  # reactions on a message for the coordinator: queued, then picked up
 GATEWAY_INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15)  # GUILDS, GUILD_MESSAGES, DIRECT_MESSAGES, MESSAGE_CONTENT
 AGENTS = ("agy", "codex", "claude")
 MAX_ATTACH = 10 * 2**20  # Discord's default upload limit
@@ -192,6 +199,8 @@ class DiscordHubBot(Notifier):
         self.rest = rest
         self.channel_id = str(channel_id)
         self.allowed = {str(u) for u in allowed_user_ids if str(u).strip()}
+        self._working: dict[int, dict[str, Any]] = {}
+        self._working_guard = threading.Lock()
         self.bot_token = bot_token
         self.nudge_after_s = nudge_after_s
         self.me = ""
@@ -215,12 +224,57 @@ class DiscordHubBot(Notifier):
     def showable(self, spec: str) -> bool:
         return self.panel.showable(spec) is not None
 
+    # ---- live "working on it" message for the coordinator -------------------------------------
+    def working(self, row: dict[str, Any], line: str) -> None:
+        if row.get("source") != "discord" or not row.get("channel_id"):
+            return
+        iid = int(row["id"])
+        with self._working_guard:
+            w = self._working.setdefault(iid, {"ch": row["channel_id"], "ref": row.get("message_id"), "lines": [],
+                                               "start": float(row.get("claimed_at") or time.time()), "mid": None,
+                                               "lock": threading.Lock()})
+            w["lines"] = (w["lines"] + [line])[-WORKING_LINES:]
+        with w["lock"]:
+            if w.get("done"):
+                return
+            payload = {"content": working_text(w), "allowed_mentions": {"parse": []}}
+            if not w["mid"]:
+                if w["ref"]:
+                    payload["message_reference"] = {"message_id": w["ref"], "fail_if_not_exists": False}
+                r = self.rest.send_raw_payload(w["ch"], payload, timeout_s=15.0)
+                w["mid"] = str(r.get("id") or "") or None
+            else:
+                self.rest.edit_raw_payload(w["ch"], w["mid"], payload)
+
+    def _take_working(self, inbox: dict[str, Any] | None) -> dict[str, Any] | None:
+        """The live status message of this inbox message, if any; it stops updating from now on."""
+        if not inbox:
+            return None
+        with self._working_guard:
+            w = self._working.pop(int(inbox["id"]), None)
+        if not w:
+            return None
+        with w["lock"]:
+            w["done"] = True
+        return w if w.get("mid") else None
+
     def reply(self, inbox: dict[str, Any] | None, text: str, files: list[str], show: list[str] | None = None) -> dict[str, Any]:
         ch = (inbox or {}).get("channel_id") or self.channel_id
         ref = (inbox or {}).get("message_id")
         sent = []
         parts = _chunks(text)
         small = [f for f in files if os.path.isfile(f) and os.path.getsize(f) <= MAX_ATTACH][:10]
+        w = self._take_working(inbox)
+        if w:  # the answer replaces the "working on it" message
+            try:
+                self.rest.edit_raw_payload(w["ch"], w["mid"], {"content": parts[0], "allowed_mentions": {"parse": []}})
+                sent.append(w["mid"])
+                parts = parts[1:]
+                ref = None
+                if not parts and small:
+                    parts = ["📎"]
+            except Exception as e:
+                print(json.dumps({"event": "discord_update_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
         for i, part in enumerate(parts):
             payload: dict[str, Any] = {"content": part, "allowed_mentions": {"parse": []}}
             if i == 0 and ref:
@@ -349,6 +403,15 @@ class DiscordHubBot(Notifier):
         ch, mid = row.get("channel_id"), row.get("message_id")
         if row.get("source") != "discord" or not ch or not mid:
             return
+        w = self._take_working(row)
+        if w:  # no answer: the status message goes away
+            try:
+                self.rest.delete_message(w["ch"], w["mid"])
+            except Exception:
+                try:
+                    self.rest.edit_raw_payload(w["ch"], w["mid"], {"content": emoji})
+                except Exception:
+                    pass
 
         def swap():
             for e, add in ((emoji, True), (SEEN, False), (QUEUED, False)):

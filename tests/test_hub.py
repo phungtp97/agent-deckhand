@@ -243,6 +243,11 @@ class FakeRest:
         self.responses.append((rtype, data or {}))
         return {}
 
+    def delete_message(self, ch, mid):
+        self.deleted = getattr(self, "deleted", [])
+        self.deleted.append((ch, mid))
+        return {"ok": True}
+
     def react(self, ch, mid, emoji, add=True):
         self.reactions = getattr(self, "reactions", [])
         self.reactions.append((ch, mid, emoji, add))
@@ -375,6 +380,39 @@ class BotUnit(unittest.TestCase):
         self.assertIn("riverpod", nxt["summary"])
         self.cfg.discord["listen_all"] = False
         self.assertIsNone(self.bot.handle_message({**plain, "id": "P3"}))
+
+    def test_working_message_then_reply_replaces_it(self):
+        online(self.state, "w1")
+        m = HubMcp(self.state, self.bot)
+        self.state.store.meta_set("coordinator_last_poll", str(time.time()))
+        self.bot.handle_message({**self.msg("what is w1 doing?"), "id": "M9"})
+        m.call("inbox_next", {}, ALL)
+        n = len(self.rest.sent)
+        m.call("workers", {}, ALL)
+        status = self.rest.sent[n]
+        self.assertIn("Working on it", status[1]["content"])
+        self.assertIn("🖥️ workers", status[1]["content"])
+        self.assertEqual(status[1]["message_reference"]["message_id"], "M9")
+        sid = str(n + 1)
+        m.call("progress", {"text": "checking its last run"}, ALL)
+        self.assertIn("💬 checking its last run", self.rest.edits[-1][2]["content"])
+        self.assertEqual(self.rest.edits[-1][1], sid)
+        iid = json.loads(self.state.store.meta_get("handling:" + ALL.name))["inbox_id"]
+        k = len(self.rest.sent)
+        m.call("reply", {"text": "w1 is idle", "inbox_id": iid}, ALL)
+        self.assertEqual(self.rest.edits[-1][1:], (sid, {"content": "w1 is idle", "allowed_mentions": {"parse": []}}))
+        self.assertEqual(len(self.rest.sent), k, "the answer edits the status message, no new message")
+        m.call("workers", {}, ALL)  # after the reply nothing more is logged
+        self.assertEqual(len(self.rest.sent), k)
+
+    def test_working_message_removed_on_acknowledge(self):
+        m = HubMcp(self.state, self.bot)
+        self.state.store.meta_set("coordinator_last_poll", str(time.time()))
+        self.bot.handle_message({**self.msg("note: x"), "id": "M10"})
+        row = json.loads(m.call("inbox_next", {}, ALL)["content"][0]["text"])
+        m.call("progress", {"text": "saving the note"}, ALL)
+        m.call("acknowledge", {"inbox_id": row["inbox_id"]}, ALL)
+        self.assertEqual(len(getattr(self.rest, "deleted", [])), 1)
 
     def test_inbox_reactions(self):
         import asyncio as aio

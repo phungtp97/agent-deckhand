@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 import re
 import time
 import uuid
@@ -25,6 +26,18 @@ from hub.store import TERMINAL
 from worker.tools import MCP_TOOLS as WORKER_TOOLS
 
 SECRET_RE = re.compile(r"dh[ksj]_[A-Za-z0-9_-]{16,}|[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|-----BEGIN [A-Z ]*PRIVATE KEY")
+QUIET_TOOLS = {"inbox_next", "reply", "acknowledge", "progress", "initialize"}
+TOOL_ICONS = {"run": "▶️", "task_status": "🔎", "task_wait": "⏳", "task_log": "📜", "workers": "🖥️", "worker_status": "🖥️",
+              "cancel": "⏹️", "retry": "🔁", "push": "⬆️"}
+
+
+def tool_line(name: str, a: dict[str, Any], failed: bool = False) -> str:
+    """One short line for the live status message: the tool and the thing it is about (never the prompt)."""
+    about = next((str(a[k]) for k in ("task_id", "repo", "worker_id", "path", "agent") if a.get(k)), "")
+    extra = f" · {a['agent']}" if name == "run" and a.get("agent") and about != str(a["agent"]) else ""
+    return f"{'⚠️' if failed else TOOL_ICONS.get(name, '🔧')} {name}{(' ' + about[:60]) if about else ''}{extra}{' (failed)' if failed else ''}"
+
+
 ACK_EMOJI = ("👍", "✅", "📝", "👌")
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SKIP_WORKER_TOOLS = {"task_status", "dashboard_view"}  # the hub has its own task_status
@@ -71,6 +84,18 @@ HUB_TOOLS: list[dict[str, Any]] = [
                     "'control' (home panel). Use them when I have to act or choose; not for progress the bot already posts.",
                 },
             },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "progress",
+        "description": "Say what you are doing while you work on a message, in a few words (\"checking mac-b's last run\"). "
+        "The bot shows it in a live status message under the user's message, next to the tools you call, and your "
+        "reply replaces that status message. Use it once or twice on anything that takes more than a few seconds.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"text": {"type": "string", "maxLength": 200}, "inbox_id": {"type": "integer",
+                           "description": "Default: the message you took last."}},
             "required": ["text"],
         },
     },
@@ -216,6 +241,9 @@ class Notifier:
     def acknowledge(self, row: dict[str, Any], emoji: str) -> None:
         """A message that needs no answer (the bot reacts with `emoji`)."""
 
+    def working(self, row: dict[str, Any], line: str) -> None:
+        """The coordinator is working on this message: show `line` in a live status message under it."""
+
 
 def _check_summary(raw: Any) -> str | None:
     if raw is None:
@@ -275,6 +303,29 @@ class HubMcp:
 
     # ---- tools -------------------------------------------------------------------------------
     def call(self, name: str, a: dict[str, Any], principal: Principal) -> dict[str, Any]:
+        res = self._call_safe(name, a, principal)
+        if name not in QUIET_TOOLS:
+            try:  # live "working on it" log under the message the coordinator is handling
+                row = self._handling(principal)
+                if row:
+                    self.notifier.working(row, tool_line(name, a, bool(res.get("isError"))))
+            except Exception as e:
+                print(json.dumps({"event": "working_line_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
+        return res
+
+    def _handling(self, p: Principal) -> dict[str, Any] | None:
+        """The inbox message this coordinator took last, while it is still unanswered and within the lease."""
+        st = self.hub.store
+        try:
+            h = json.loads(st.meta_get(f"handling:{p.name}", "") or "{}")
+        except ValueError:
+            return None
+        if not h or time.time() - float(h.get("at", 0)) > self.hub.cfg.inbox_lease_s:
+            return None
+        row = st.inbox_get(int(h["inbox_id"]))
+        return row if row and not row.get("replied_at") else None
+
+    def _call_safe(self, name: str, a: dict[str, Any], principal: Principal) -> dict[str, Any]:
         try:
             return text_result(self._call(name, a, principal))
         except (PolicyError, PermissionError) as e:
@@ -349,6 +400,12 @@ class HubMcp:
                 if not inbox.get("replied_at"):
                     st.latency("coordinator_reply_s", time.time() - inbox["created_at"], f"inbox:{inbox['id']}")
             return {"ok": True, **out}
+        if name == "progress":
+            row = st.inbox_get(int(a["inbox_id"])) if a.get("inbox_id") is not None else self._handling(p)
+            if not row:
+                return {"ok": False, "note": "no message in hand; call inbox_next first"}
+            self.notifier.working(row, "💬 " + str(a["text"]).strip()[:200])
+            return {"ok": True}
         if name == "acknowledge":
             inbox = st.inbox_get(int(a["inbox_id"]))
             if not inbox:

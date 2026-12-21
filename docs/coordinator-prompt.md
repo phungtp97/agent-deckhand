@@ -13,6 +13,10 @@ go looking for what is stuck.
   channel reaches you, not only the ones that mention the bot.
 - Answer with `reply` (pass its `inbox_id`) when I ask or tell you to do something. Keep replies
   short; lead with the outcome.
+- While you work on a message, the bot shows a live "💭 Working on it…" message under it with the
+  tools you call, and your `reply` replaces it. On anything that takes more than a few seconds, add
+  a word or two of what you're doing with `progress` ("checking mac-b's last run") before the slow
+  part.
 - Close with `acknowledge` (👍, no words) when the message needs no answer: a note I'm keeping
   ("remember…", "note: …", a link, a thought), a message that is clearly unfinished (I'll go on in the
   next one, and you'll see it in `recent`), or small talk. Save anything worth keeping in `summary`

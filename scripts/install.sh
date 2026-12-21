@@ -76,7 +76,8 @@ else log "python deps match requirements.txt"; fi
 # 4. Fixture app deps (flutter pub get is itself idempotent; regenerates linux/flutter/ephemeral)
 if [ -x "$FLUTTER_ROOT/bin/flutter" ]; then
   ( cd "$HERE/app_fixture/flutter_hello" && "$FLUTTER_ROOT/bin/flutter" config --no-analytics >/dev/null 2>&1 || true
-    "$FLUTTER_ROOT/bin/flutter" pub get --offline >/dev/null 2>&1 || "$FLUTTER_ROOT/bin/flutter" pub get >/dev/null )
+    "$FLUTTER_ROOT/bin/flutter" pub get --offline >/dev/null 2>&1 || "$FLUTTER_ROOT/bin/flutter" pub get >/dev/null 2>&1 ) \
+    || log "WARN the Flutter fixture app's packages didn't resolve with this Flutter ($("$FLUTTER_ROOT/bin/flutter" --version 2>/dev/null | head -1)); only the fixture self-test is affected, your own Flutter projects work as before"
 fi
 echo "export FLUTTER_ROOT=$FLUTTER_ROOT" > "$HERE/.env.sh"
 [ $changed = 0 ] && log "NO-OP: environment already matches pins" || log "done (changes applied)"
