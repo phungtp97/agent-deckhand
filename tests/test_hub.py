@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""Hub tests: unit (policy, routing, blocked detection, cross-check, scheduler, Discord bot)
+and end-to-end against real `deckhand connect` workers (agent.run with a fake agent,
+tool.call with worker guards, hub restart mid-task, artifact upload, MCP over HTTP).
+
+No Discord, Muse, Flutter or real coding agent needed.
+"""
+import asyncio
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import websockets  # noqa: E402
+
+from hub.config import HubConfig, Principal  # noqa: E402
+from hub.core import HubState, NoWorker, PolicyError, cross_check  # noqa: E402
+from hub.discord import DiscordHubBot, parse_command  # noqa: E402
+from hub.mcp import HubMcp  # noqa: E402
+from hub.scheduler import Scheduler, add_schedule, cron_matches  # noqa: E402
+from hub.server import Hub  # noqa: E402
+from hub.store import Store  # noqa: E402
+
+SECRET = secrets.token_hex(24)
+ALL = Principal("test")
+CAPS = {
+    "task_kinds": ["tool.call", "agent.run", "sleep"],
+    "worker_tools": ["repo_read", "android_screenshot", "android_boot", "delegate_agent"],
+    "coding_agents": ["agy"],
+    "android": {"devices": 0, "avds": 0},
+    "repos": ["demo"],
+}
+
+
+def cfg_for(tmp: str, **kw) -> HubConfig:
+    c = HubConfig(enabled=True, data_dir=tmp, bind="127.0.0.1", worker_port=0, api_port=0, allow_test_kinds=True,
+                  stall_after_s=600, sync_wait_s=5.0)
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+def online(state: HubState, wid: str, caps: dict | None = None) -> None:
+    state.store.upsert_worker(wid, online=1, caps=caps or CAPS, session_id="s", last_seen=time.time())
+
+
+# ------------------------------------------------------------------------------------------------
+class HubUnit(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.cfg = cfg_for(self.tmp, sensitive_repos=["work-repo"])
+        self.state = HubState(self.cfg, Store(":memory:"), SECRET)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_policy_refuses_protected_branch_and_sensitive_repo(self):
+        online(self.state, "w1")
+        with self.assertRaises(PolicyError):
+            self.state.submit("agent.run", {"repo": "demo", "prompt": "x", "branch": "main"}, ALL)
+        with self.assertRaises(PolicyError):
+            self.state.submit("agent.run", {"repo": "work-repo", "prompt": "x"}, ALL)
+        scoped = Principal("muse", repos=["demo"])
+        with self.assertRaises(PolicyError):
+            self.state.submit("agent.run", {"repo": "other", "prompt": "x"}, scoped)
+        with self.assertRaises(PolicyError):
+            self.state.submit("rm.rf", {}, ALL)
+
+    def test_routing_by_capability_and_clear_error(self):
+        online(self.state, "mac-b", {**CAPS, "coding_agents": ["agy", "codex"]})
+        online(self.state, "hack", {**CAPS, "coding_agents": [], "android": {"devices": 1}})
+        t = self.state.submit("agent.run", {"repo": "demo", "prompt": "x", "agent": "codex"}, ALL)
+        self.assertEqual(t["worker_id"], "mac-b")
+        t = self.state.submit("tool.call", {"name": "android_screenshot", "arguments": {}}, ALL)
+        self.assertEqual(t["worker_id"], "hack")
+        with self.assertRaises(NoWorker) as e:
+            self.state.submit("agent.run", {"repo": "demo", "prompt": "x", "agent": "claude"}, ALL)
+        self.assertIn("mac-b", str(e.exception))
+        self.assertIn("no claude", str(e.exception))
+        # outbox holds the commands for the chosen workers
+        self.assertEqual(len(self.state.store.pending("mac-b")), 1)
+
+    def test_queue_until_worker_appears(self):
+        t = self.state.submit("agent.run", {"repo": "demo", "prompt": "x"}, ALL, queue=True)
+        self.assertEqual(t["status"], "queued")
+        self.assertIsNone(t["worker_id"])
+        self.state.handle_event("w9", {"type": "register", "seq": 1, "capabilities": CAPS})
+        self.assertEqual(self.state.store.task(t["task_id"])["worker_id"], "w9")
+
+    def _run_task(self, wid="w1", kind="agent.run"):
+        online(self.state, wid)
+        params = {"repo": "demo", "prompt": "x"} if kind == "agent.run" else {"name": "repo_read", "arguments": {"repo": "demo"}}
+        return self.state.submit(kind, params, ALL)["task_id"]
+
+    def test_needs_input_and_stall(self):
+        tid = self._run_task()
+        self.state.handle_event("w1", {"type": "task.started", "seq": 1, "task_id": tid})
+        self.state.handle_event("w1", {"type": "log", "seq": 2, "task_id": tid, "message": "Overwrite file? (y/n)"})
+        self.assertTrue(self.state.store.task(tid)["blocked_reason"].startswith("needs input"))
+        self.state.unblock(tid, "answered")
+        self.assertEqual(self.state.sweep(now=time.time() + 30), [])
+        stalled = self.state.sweep(now=time.time() + 700)
+        self.assertEqual([t["task_id"] for t in stalled], [tid])
+        self.assertIn("stalled", self.state.store.task(tid)["blocked_reason"])
+        # a new event clears a stall
+        self.state.handle_event("w1", {"type": "task.progress", "seq": 3, "task_id": tid, "message": "back"})
+        self.assertIsNone(self.state.store.task(tid)["blocked_reason"])
+
+    def test_repeated_failure_and_guard_refusal(self):
+        seq = 0
+        reasons = []
+        for _ in range(2):
+            tid = self._run_task()
+            seq += 1
+            self.state.handle_event("w1", {"type": "task.result", "seq": seq, "task_id": tid, "status": "failed",
+                                           "result": {"error": "FileNotFoundError: /tmp/x/123 missing"}})
+            reasons.append(self.state.store.task(tid)["blocked_reason"])
+        self.assertIsNone(reasons[0])
+        self.assertTrue(reasons[1].startswith("repeated failure (2x)"))
+        tid = self._run_task()
+        self.state.handle_event("w1", {"type": "task.result", "seq": seq + 1, "task_id": tid, "status": "failed",
+                                       "result": {"error": "ValueError: current branch 'main' is protected"}})
+        self.assertTrue(self.state.store.task(tid)["blocked_reason"].startswith("guard refusal"))
+
+    def test_cross_check(self):
+        self.assertIn("exit_code=1", cross_check("agent.run", {"output_tail": "Done. All tests passed!", "exit_code": 1}))
+        self.assertIn("no test run", cross_check("agent.run", {"output_tail": "All tests pass", "exit_code": 0}))
+        self.assertEqual(cross_check("agent.run", {"output_tail": "flutter test\n12 tests passed", "exit_code": 0}), "")
+        self.assertEqual(cross_check("agent.run", {"output_tail": "refactored", "exit_code": 0}), "")
+        tid = self._run_task()
+        self.state.handle_event("w1", {"type": "task.result", "seq": 1, "task_id": tid, "status": "succeeded",
+                                       "result": {"output_tail": "Build succeeded", "exit_code": 2, "ok": False}})
+        t = self.state.store.task(tid)
+        self.assertIn("claim mismatch", t["blocked_reason"])
+        self.assertTrue(any(f["type"] == "claim_mismatch" for f in t["flags"]))
+
+    def test_seq_dedup_and_ack(self):
+        tid = self._run_task()
+        self.assertEqual(self.state.handle_event("w1", {"type": "task.started", "seq": 5, "task_id": tid}), {"type": "ack", "seq": 5})
+        self.assertEqual(self.state.handle_event("w1", {"type": "task.started", "seq": 4, "task_id": tid}), {"type": "ack", "seq": 5})
+
+    def test_inbox_lease(self):
+        st = self.state.store
+        st.inbox_add("discord", "hello", author_name="me")
+        a = st.inbox_claim("muse", 900)
+        self.assertEqual(a["content"], "hello")
+        self.assertIsNone(st.inbox_claim("muse", 900))
+        self.assertIsNotNone(st.inbox_claim("muse", 0))  # lease expired, unreplied -> comes back
+
+    def test_mcp_contract(self):
+        online(self.state, "w1")
+        m = HubMcp(self.state)
+        code, body, hdr = m.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, ALL)
+        self.assertEqual(body["result"]["serverInfo"]["name"], "deckhand-hub")
+        names = {t["name"] for t in m.handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, ALL)[1]["result"]["tools"]}
+        for n in ("inbox_next", "reply", "run", "blocked_list", "task_log", "schedule_add", "repo_read", "delegate_agent"):
+            self.assertIn(n, names)
+        self.assertNotIn("dashboard_view", names)
+        r = json.loads(m.call("run", {"repo": "demo", "prompt": "hi"}, ALL)["content"][0]["text"])
+        self.assertEqual(r["worker_id"], "w1")
+        r = m.call("run", {"repo": "work-repo", "prompt": "hi"}, ALL)
+        self.assertTrue(r["isError"])
+        self.assertEqual(json.loads(r["content"][0]["text"])["code"], 403)
+        self.assertEqual(json.loads(m.call("inbox_next", {}, ALL)["content"][0]["text"]), {"empty": True})
+        # delegate_agent maps to agent.run
+        r = json.loads(m.call("delegate_agent", {"repo": "demo", "prompt": "x"}, ALL)["content"][0]["text"])
+        self.assertEqual(self.state.store.task(r["task_id"])["kind"], "agent.run")
+
+    def test_scheduler(self):
+        self.assertTrue(cron_matches("0 9 * * *", 1766282400, "Asia/Ho_Chi_Minh"))  # 2025-12-21 02:00 UTC = 09:00 ICT
+        self.assertFalse(cron_matches("0 9 * * *", 1766282400, "UTC"))
+        posted = []
+        self.cfg.tokens = [{"name": "muse", "sha256": "x", "repos": ["demo"]}]
+        sch = Scheduler(self.state, "UTC", posted.append)
+        add_schedule(self.state.store, "digest", "* * * * *", {"type": "digest", "hours": 24}, "muse")
+        add_schedule(self.state.store, "ask", "* * * * *", {"type": "inbox", "text": "report blockers"}, "muse")
+        now = time.time()
+        self.assertEqual(len(sch.tick(now)), 2)
+        self.assertEqual(sch.tick(now + 1), [])  # once per minute
+        self.assertTrue(posted and posted[0].startswith("**Digest"))
+        self.assertIn("report blockers", self.state.store.inbox_waiting()[0]["content"])
+        # a scheduled run uses its owner's scope: out-of-scope repo -> error posted, nothing submitted
+        add_schedule(self.state.store, "bad", "* * * * *", {"type": "run", "repo": "other", "prompt": "x"}, "muse")
+        sch.tick(now + 61)
+        self.assertTrue(any("bad" in p for p in posted))
+
+
+class FakeRest:
+    def __init__(self):
+        self.sent, self.edits, self.n = [], [], 0
+
+    def send_raw_payload(self, ch, payload, files=None, timeout_s=None):
+        self.n += 1
+        self.sent.append((ch, payload, files))
+        return {"id": str(self.n)}
+
+    def edit_raw_payload(self, ch, mid, payload):
+        self.edits.append((ch, mid, payload))
+        return {"id": mid}
+
+
+class BotUnit(unittest.TestCase):
+    def setUp(self):
+        self.cfg = cfg_for(tempfile.mkdtemp(), sensitive_repos=["work-repo"])
+        self.state = HubState(self.cfg, Store(":memory:"), SECRET)
+        self.rest = FakeRest()
+        self.bot = DiscordHubBot(self.state, self.rest, "C1", ["U1"], nudge_after_s=600)
+        self.bot.me = "BOT"
+
+    def msg(self, text, author="U1"):
+        return {"id": "M1", "channel_id": "C1", "guild_id": "G", "content": f"<@BOT> {text}",
+                "author": {"id": author, "username": "me"}, "mentions": [{"id": "BOT"}]}
+
+    def test_parse(self):
+        self.assertEqual(parse_command("run demo codex fix it"), {"cmd": "run", "repo": "demo", "agent": "codex", "prompt": "fix it"})
+        self.assertEqual(parse_command("run demo fix it")["agent"], "agy")
+        self.assertEqual(parse_command("what's blocked?")["cmd"], "inbox")
+
+    def test_inbox_ack_and_nudge(self):
+        out = self.bot.handle_message(self.msg("please make the 2048 demo"))
+        self.assertIn("queued for the coordinator", out)
+        self.assertIn("No coordinator has connected yet", out)
+        self.assertIsNone(self.bot.handle_message(self.msg("hi", author="stranger")))
+        self.state.store.x("UPDATE inbox SET created_at=?", (time.time() - 700,))
+        self.assertEqual(self.bot.nudge_check(), 1)
+        self.assertEqual(self.bot.nudge_check(), 0)
+
+    def test_run_direct_and_progress(self):
+        online(self.state, "w1")
+        self.assertIsNone(self.bot.handle_message(self.msg("run demo add a README")))
+        t = self.state.store.tasks(limit=1)[0]
+        self.bot.task_update("task.created", t["task_id"])
+        self.assertIn(t["task_id"], self.rest.sent[-1][1]["content"])
+        self.state.handle_event("w1", {"type": "task.result", "seq": 1, "task_id": t["task_id"], "status": "succeeded",
+                                       "result": {"ok": True, "exit_code": 0, "diff_stat": " README.md | 3 +++"}})
+        self.bot.task_update("task.result", t["task_id"])
+        self.assertIn("README.md", self.rest.edits[-1][2]["content"])
+        self.assertIn("⛔", self.bot.handle_message(self.msg("run work-repo do it")))
+        self.assertIn("🔌", self.bot.handle_message(self.msg("run demo claude do it")))
+
+
+# ------------------------------------------------------------------------------------------------
+def git_repo(path: str) -> None:
+    os.makedirs(path)
+    run = lambda *a: subprocess.run(a, cwd=path, check=True, capture_output=True)  # noqa: E731
+    run("git", "init", "-q", "-b", "main")
+    run("git", "config", "user.email", "t@example.com")
+    run("git", "config", "user.name", "t")
+    with open(os.path.join(path, "README.md"), "w") as f:
+        f.write("hello demo\n")
+    run("git", "add", ".")
+    run("git", "commit", "-qm", "init")
+
+
+FAKE_AGY = """#!/bin/bash
+echo "fake agy: $*"
+for i in 1 2 3; do echo "step $i"; sleep 0.3; done
+echo "edit" >> NOTES.md
+echo "All tests passed"
+exit ${FAKE_EXIT:-0}
+"""
+
+
+class HubE2E(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.repos = os.path.join(self.tmp, "repos")
+        git_repo(os.path.join(self.repos, "demo"))
+        git_repo(os.path.join(self.repos, "demo2"))
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        with open(os.path.join(self.bin, "agy"), "w") as f:
+            f.write(FAKE_AGY)
+        os.chmod(os.path.join(self.bin, "agy"), 0o755)
+        self.cfg = cfg_for(os.path.join(self.tmp, "hub"), sensitive_repos=["work-repo"])
+        self.token = self.cfg.add_token("muse", ["demo", "demo2"])
+        self.procs = []
+        self.ws_port = 0
+        await self.start_hub()
+
+    async def start_hub(self):
+        self.hub = Hub(self.cfg, SECRET)
+        self.hub.loop = asyncio.get_running_loop()
+        self.hub.start_http()
+        self.ws = await websockets.serve(self.hub.handle_ws, "127.0.0.1", self.ws_port, process_request=self.hub.ws_http)
+        self.ws_port = self.ws.sockets[0].getsockname()[1]
+
+    async def stop_hub(self):
+        self.ws.close()
+        await self.ws.wait_closed()
+        for w in list(self.hub.sockets.values()):
+            await w.close()
+        await asyncio.to_thread(self.hub.shutdown)
+        self.hub.store.close()
+
+    async def asyncTearDown(self):
+        for p in self.procs:
+            p.terminate()
+        for p in self.procs:
+            await asyncio.to_thread(p.wait, 10)
+        await self.stop_hub()
+        subprocess.run(["tmux", "-L", "deckhand", "kill-server"], capture_output=True)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def spawn(self, wid, tmux=False, extra_env=None):
+        env = {**os.environ, "WORKER_SECRET": SECRET, "PATH": self.bin + os.pathsep + os.environ["PATH"],
+               "HUB_API_URL": f"http://127.0.0.1:{self.hub.api_port}", "DECKHAND_NO_TMUX": "0" if tmux else "1",
+               **(extra_env or {})}
+        p = subprocess.Popen([sys.executable, "-m", "worker.cli", "connect", "--url", f"ws://127.0.0.1:{self.ws_port}/worker",
+                              "--worker-id", wid, "--state-dir", os.path.join(self.tmp, wid), "--heartbeat", "0.5",
+                              "--repos-root", self.repos],
+                             cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
+                             stderr=None if os.environ.get("E2E_VERBOSE") else subprocess.DEVNULL)
+        self.procs.append(p)
+        return p
+
+    async def until(self, pred, timeout=40):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            v = await asyncio.to_thread(pred)
+            if v:
+                return v
+            await asyncio.sleep(0.2)
+        self.fail("timed out")
+
+    def task(self, tid):
+        return self.hub.store.task(tid)
+
+    def done(self, tid):
+        t = self.task(tid)
+        return t if t and t["status"] in ("succeeded", "failed", "cancelled") else None
+
+    async def registered(self, wid):
+        return await self.until(lambda: (self.hub.store.worker(wid) or {}).get("caps", {}).get("task_kinds"))
+
+    async def test_agent_run_tool_call_and_guards(self):
+        self.spawn("mac-b")
+        kinds = await self.registered("mac-b")
+        self.assertIn("agent.run", kinds)
+        w = self.hub.store.worker("mac-b")
+        self.assertIn("agy", w["caps"]["coding_agents"])
+        self.assertIn("demo", w["caps"]["repos"])
+
+        t = await asyncio.to_thread(self.hub.state.submit, "agent.run", {"repo": "demo", "prompt": "make notes"}, ALL)
+        t = await self.until(lambda: self.done(t["task_id"]))
+        self.assertEqual(t["status"], "succeeded", t["result"])
+        self.assertTrue(t["result"]["branch"].startswith("deckhand/"))  # main was protected -> own branch
+        self.assertIn("NOTES.md", t["result"]["git_status"])
+        log = self.hub.state.task_log(t["task_id"])["log_tail"]
+        self.assertTrue(any("step 3" in ln for ln in log), log)
+        # claimed tests pass, no test command in the log -> flagged
+        self.assertIn("no test run", t["blocked_reason"] or "")
+
+        # tool.call through the hub; the worker's own guard refuses writing to main
+        t = await asyncio.to_thread(self.hub.state.submit, "tool.call",
+                                    {"name": "repo_read", "arguments": {"repo": "demo", "path": "README.md"}}, ALL)
+        t = await self.until(lambda: self.done(t["task_id"]))
+        self.assertEqual(t["status"], "succeeded")
+        self.assertIn("hello demo", json.dumps(t["result"]))
+        t = await asyncio.to_thread(self.hub.state.submit, "tool.call",
+                                    {"name": "repo_write", "arguments": {"repo": "demo2", "path": "x.txt", "content": "x"}}, ALL)
+        t = await self.until(lambda: self.done(t["task_id"]))
+        self.assertEqual(t["status"], "failed")
+        self.assertTrue((t["blocked_reason"] or "").startswith("guard refusal"), t)
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+    async def test_agent_run_in_tmux_fails_with_exit_code(self):
+        self.spawn("mac-t", tmux=True, extra_env={"FAKE_EXIT": "3"})
+        await self.registered("mac-t")
+        t = await asyncio.to_thread(self.hub.state.submit, "agent.run", {"repo": "demo", "prompt": "x", "branch": "feat/t"}, ALL)
+        t = await self.until(lambda: self.done(t["task_id"]))
+        self.assertEqual(t["status"], "failed")
+        self.assertEqual(t["result"]["exit_code"], 3)
+        self.assertEqual(t["result"]["tmux_session"], f"dh-{t['task_id']}")
+        self.assertIn("exit_code=3", t["blocked_reason"])  # "All tests passed" but exit 3
+
+    async def test_hub_restart_mid_task_loses_nothing(self):
+        self.spawn("w1")
+        await self.registered("w1")
+        t = await asyncio.to_thread(self.hub.state.submit, "sleep", {"seconds": 5}, ALL)
+        tid = t["task_id"]
+        await self.until(lambda: (self.task(tid)["progress"] or {}).get("percent"))
+        await self.stop_hub()
+        await asyncio.sleep(1.5)  # the worker keeps running and buffers events
+        await self.start_hub()
+        t = await self.until(lambda: self.done(tid), timeout=60)
+        self.assertEqual(t["status"], "succeeded")
+        pcts = [e["body"].get("percent") for e in self.hub.store.events(tid) if e["type"] == "task.progress"]
+        self.assertEqual(sorted(set(pcts)), [20, 40, 60, 80, 100], pcts)  # every step arrived exactly once
+        self.assertEqual(len(pcts), len(set(pcts)))
+
+    async def test_artifact_upload_and_range(self):
+        from worker.hubtasks import upload_artifact
+
+        self.spawn("w1")
+        await self.registered("w1")
+        t = await asyncio.to_thread(self.hub.state.submit, "sleep", {"seconds": 3}, ALL)
+        f = os.path.join(self.tmp, "demo.mp4")
+        data = os.urandom(5000)
+        with open(f, "wb") as fh:
+            fh.write(data)
+        base = f"http://127.0.0.1:{self.hub.api_port}"
+        out = await asyncio.to_thread(upload_artifact, base, SECRET, "w1", t["task_id"], f)
+        self.assertTrue(out["ok"])
+        art = self.task(t["task_id"])["artifacts"][0]
+        self.assertEqual(art["kind"], "video")
+        self.assertEqual(art["sha256"], hashlib.sha256(data).hexdigest())
+        req = urllib.request.Request(f"{base}/artifacts/{t['task_id']}/demo.mp4", headers={"Range": "bytes=100-199"})
+        with urllib.request.urlopen(req) as r:
+            self.assertEqual(r.status, 206)
+            self.assertEqual(r.read(), data[100:200])
+        with self.assertRaises(urllib.error.HTTPError) as e:  # wrong secret
+            await asyncio.to_thread(upload_artifact, base, "nope", "w1", t["task_id"], f)
+        self.assertEqual(e.exception.code, 401)
+
+    async def test_mcp_over_http_with_token_scope(self):
+        base = f"http://127.0.0.1:{self.hub.api_port}/mcp"
+
+        def rpc(method, params=None, token=self.token):
+            req = urllib.request.Request(base, data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode(),
+                                         headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"}, method="POST")
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read())
+
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            await asyncio.to_thread(rpc, "tools/list", None, "wrong")
+        self.assertEqual(e.exception.code, 401)
+        tools = (await asyncio.to_thread(rpc, "tools/list"))["result"]["tools"]
+        self.assertIn("inbox_next", {t["name"] for t in tools})
+        r = await asyncio.to_thread(rpc, "tools/call", {"name": "run", "arguments": {"repo": "work-repo", "prompt": "x"}})
+        self.assertIn("403", r["result"]["content"][0]["text"])
+        r = await asyncio.to_thread(rpc, "tools/call", {"name": "workers", "arguments": {}})
+        self.assertIn("machines are off", r["result"]["content"][0]["text"])
+        self.spawn("w1")
+        await self.registered("w1")
+        r = await asyncio.to_thread(rpc, "tools/call", {"name": "repo_read", "arguments": {"repo": "demo", "path": "README.md"}})
+        body = json.loads(r["result"]["content"][0]["text"])
+        self.assertEqual(body["status"], "succeeded", body)
+        self.assertIn("hello demo", json.dumps(body["result"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,272 @@
+"""SQLite state for the hub: workers, tasks, outbox, events, inbox, schedules.
+
+Everything the hub knows lives here, so a restart loses nothing: sessions keep their
+`last_seq` (workers resume and replay), queued commands stay in the outbox, and the
+coordinator inbox survives.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from typing import Any, Iterable
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS workers (
+    worker_id   TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL DEFAULT '',
+    last_seq    INTEGER NOT NULL DEFAULT 0,
+    caps        TEXT NOT NULL DEFAULT '{}',
+    resources   TEXT NOT NULL DEFAULT '{}',
+    running     TEXT NOT NULL DEFAULT '[]',
+    online      INTEGER NOT NULL DEFAULT 0,
+    last_seen   REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id        TEXT PRIMARY KEY,
+    worker_id      TEXT,
+    kind           TEXT NOT NULL,
+    params         TEXT NOT NULL DEFAULT '{}',
+    repo           TEXT NOT NULL DEFAULT '',
+    branch         TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL,
+    progress       TEXT,
+    result         TEXT,
+    artifacts      TEXT NOT NULL DEFAULT '[]',
+    flags          TEXT NOT NULL DEFAULT '[]',
+    blocked_reason TEXT,
+    blocked_at     REAL,
+    origin         TEXT NOT NULL DEFAULT '{}',
+    principal      TEXT NOT NULL DEFAULT '',
+    created_at     REAL NOT NULL,
+    updated_at     REAL NOT NULL,
+    last_event_at  REAL NOT NULL,
+    finished_at    REAL
+);
+CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
+CREATE TABLE IF NOT EXISTS outbox (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    worker_id TEXT NOT NULL,
+    cmd       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id   TEXT,
+    worker_id TEXT,
+    ts        REAL NOT NULL,
+    type      TEXT NOT NULL,
+    body      TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS events_task ON events(task_id, id);
+CREATE TABLE IF NOT EXISTS inbox (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    source       TEXT NOT NULL,
+    channel_id   TEXT NOT NULL DEFAULT '',
+    message_id   TEXT NOT NULL DEFAULT '',
+    author_id    TEXT NOT NULL DEFAULT '',
+    author_name  TEXT NOT NULL DEFAULT '',
+    content      TEXT NOT NULL,
+    created_at   REAL NOT NULL,
+    claimed_at   REAL,
+    claimed_by   TEXT,
+    replied_at   REAL,
+    nudged_at    REAL
+);
+CREATE TABLE IF NOT EXISTS schedules (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    cron       TEXT NOT NULL,
+    action     TEXT NOT NULL,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    last_fired REAL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+TERMINAL = ("succeeded", "failed", "cancelled", "blocked_quota")
+_JSON_COLS = {"params", "progress", "result", "artifacts", "flags", "origin", "caps", "resources", "running", "action", "body"}
+
+
+def _row(cur: sqlite3.Cursor, row: tuple) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for (name, *_), val in zip(cur.description, row):
+        if name in _JSON_COLS and isinstance(val, str):
+            try:
+                val = json.loads(val)
+            except ValueError:
+                pass
+        out[name] = val
+    return out
+
+
+class Store:
+    def __init__(self, path: str):
+        if path != ":memory:":
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.path = path
+        self._lock = threading.RLock()
+        self._depth = 0  # transaction nesting on this connection (guarded by _lock)
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db.row_factory = _row
+        with self._lock:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA synchronous=NORMAL")
+            self.db.executescript(SCHEMA)
+
+    # ---- low level ---------------------------------------------------------------------------
+    def q(self, sql: str, args: Iterable[Any] = ()) -> list[dict[str, Any]]:
+        with self._lock:
+            return self.db.execute(sql, tuple(args)).fetchall()
+
+    def one(self, sql: str, args: Iterable[Any] = ()) -> dict[str, Any] | None:
+        rows = self.q(sql, args)
+        return rows[0] if rows else None
+
+    def x(self, sql: str, args: Iterable[Any] = ()) -> int:
+        with self._lock:
+            cur = self.db.execute(sql, tuple(args))
+            return cur.lastrowid or cur.rowcount
+
+    def tx(self):
+        """`with store.tx():` groups writes atomically. Nested calls join the outer transaction.
+
+        The lock is held for the whole transaction, so other threads (sharing this
+        connection) never see or join a half-done one.
+        """
+        store = self
+
+        class _Tx:
+            def __enter__(self):
+                store._lock.acquire()
+                if store._depth == 0:
+                    store.db.execute("BEGIN IMMEDIATE")
+                store._depth += 1
+                return store
+
+            def __exit__(self, et, ev, tb):
+                try:
+                    store._depth -= 1
+                    if store._depth == 0:
+                        store.db.execute("ROLLBACK" if et else "COMMIT")
+                finally:
+                    store._lock.release()
+                return False
+
+        return _Tx()
+
+    def close(self):
+        with self._lock:
+            self.db.close()
+
+    # ---- meta --------------------------------------------------------------------------------
+    def meta_get(self, key: str, default: str | None = None) -> str | None:
+        r = self.one("SELECT value FROM meta WHERE key=?", (key,))
+        return r["value"] if r else default
+
+    def meta_set(self, key: str, value: str) -> None:
+        self.x("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+    # ---- workers -----------------------------------------------------------------------------
+    def worker(self, wid: str) -> dict[str, Any] | None:
+        return self.one("SELECT * FROM workers WHERE worker_id=?", (wid,))
+
+    def workers(self, online_only: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM workers" + (" WHERE online=1" if online_only else "") + " ORDER BY worker_id"
+        return self.q(sql)
+
+    def upsert_worker(self, wid: str, **fields: Any) -> None:
+        cur = self.worker(wid)
+        enc = {k: (json.dumps(v) if k in _JSON_COLS else v) for k, v in fields.items()}
+        if cur is None:
+            cols = ["worker_id", *enc]
+            self.x(f"INSERT INTO workers({','.join(cols)}) VALUES({','.join('?' * len(cols))})", (wid, *enc.values()))
+        elif enc:
+            sets = ",".join(f"{k}=?" for k in enc)
+            self.x(f"UPDATE workers SET {sets} WHERE worker_id=?", (*enc.values(), wid))
+
+    # ---- tasks -------------------------------------------------------------------------------
+    def task(self, tid: str) -> dict[str, Any] | None:
+        return self.one("SELECT * FROM tasks WHERE task_id=?", (tid,))
+
+    def insert_task(self, rec: dict[str, Any]) -> None:
+        enc = {k: (json.dumps(v) if k in _JSON_COLS else v) for k, v in rec.items()}
+        cols = list(enc)
+        self.x(f"INSERT INTO tasks({','.join(cols)}) VALUES({','.join('?' * len(cols))})", enc.values())
+
+    def update_task(self, tid: str, **fields: Any) -> None:
+        if not fields:
+            return
+        fields.setdefault("updated_at", time.time())
+        enc = {k: (json.dumps(v) if k in _JSON_COLS else v) for k, v in fields.items()}
+        sets = ",".join(f"{k}=?" for k in enc)
+        self.x(f"UPDATE tasks SET {sets} WHERE task_id=?", (*enc.values(), tid))
+
+    def tasks(self, status: Iterable[str] | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        if status:
+            st = list(status)
+            return self.q(
+                f"SELECT * FROM tasks WHERE status IN ({','.join('?' * len(st))}) ORDER BY created_at DESC LIMIT ?",
+                (*st, limit),
+            )
+        return self.q("SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,))
+
+    def active_tasks(self) -> list[dict[str, Any]]:
+        return self.q(
+            f"SELECT * FROM tasks WHERE status NOT IN ({','.join('?' * len(TERMINAL))}) ORDER BY created_at",
+            TERMINAL,
+        )
+
+    # ---- outbox ------------------------------------------------------------------------------
+    def enqueue(self, wid: str, cmd: dict[str, Any]) -> None:
+        self.x("INSERT INTO outbox(worker_id, cmd) VALUES(?,?)", (wid, json.dumps(cmd)))
+
+    def pending(self, wid: str) -> list[tuple[int, dict[str, Any]]]:
+        rows = self.q("SELECT id, cmd FROM outbox WHERE worker_id=? ORDER BY id", (wid,))
+        return [(r["id"], json.loads(r["cmd"])) for r in rows]
+
+    def delivered(self, outbox_id: int) -> None:
+        self.x("DELETE FROM outbox WHERE id=?", (outbox_id,))
+
+    # ---- events ------------------------------------------------------------------------------
+    def add_event(self, task_id: str | None, wid: str | None, typ: str, body: dict[str, Any], ts: float | None = None) -> None:
+        self.x(
+            "INSERT INTO events(task_id, worker_id, ts, type, body) VALUES(?,?,?,?,?)",
+            (task_id, wid, ts or time.time(), typ, json.dumps(body)),
+        )
+
+    def events(self, task_id: str, limit: int = 200) -> list[dict[str, Any]]:
+        rows = self.q("SELECT * FROM events WHERE task_id=? ORDER BY id DESC LIMIT ?", (task_id, limit))
+        return list(reversed(rows))
+
+    # ---- inbox -------------------------------------------------------------------------------
+    def inbox_add(self, source: str, content: str, **fields: Any) -> int:
+        cols = ["source", "content", "created_at", *fields]
+        return self.x(
+            f"INSERT INTO inbox({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+            (source, content, time.time(), *fields.values()),
+        )
+
+    def inbox_get(self, iid: int) -> dict[str, Any] | None:
+        return self.one("SELECT * FROM inbox WHERE id=?", (iid,))
+
+    def inbox_claim(self, who: str, lease_s: float) -> dict[str, Any] | None:
+        """Oldest message nobody holds a live lease on; unreplied claims expire after `lease_s`."""
+        now = time.time()
+        with self.tx():
+            row = self.one(
+                "SELECT * FROM inbox WHERE replied_at IS NULL AND (claimed_at IS NULL OR claimed_at < ?) ORDER BY id LIMIT 1",
+                (now - lease_s,),
+            )
+            if row:
+                self.db.execute("UPDATE inbox SET claimed_at=?, claimed_by=? WHERE id=?", (now, who, row["id"]))
+                row["claimed_at"], row["claimed_by"] = now, who
+            return row
+
+    def inbox_waiting(self) -> list[dict[str, Any]]:
+        return self.q("SELECT * FROM inbox WHERE replied_at IS NULL ORDER BY id")

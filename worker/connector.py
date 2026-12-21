@@ -168,6 +168,8 @@ class Worker:
         hb_interval: float = 2.0,
         mode: str = "attached",
         extra_secrets: list[str] | None = None,
+        allow_repos: list[str] | None = None,
+        repos_root: str | None = None,
     ):
         self.url, self.worker_id, self.secret = url, worker_id, secret
         self.hb_interval = hb_interval
@@ -191,6 +193,13 @@ class Worker:
         self.ws = None
         self.reconnects = 0
         self.stop = asyncio.Event()
+        # Lazy: worker.executor imports this module, and hubtasks imports worker.executor.
+        from worker.hubtasks import HubToolbox, allowlist_from_env, hub_api_base
+
+        self.toolbox = HubToolbox(
+            worker_id, state_dir, allowlist_from_env(allow_repos, repos_root), (*self.extra_secrets, secret)
+        )
+        self.api_base = hub_api_base(url)
         self._save()
 
     def _save(self):
@@ -293,6 +302,8 @@ class Worker:
                 "sleep",
                 "stream.start",
                 "stream.stop",
+                "tool.call",
+                "agent.run",
             ],
             "compute_presets": sorted(COMPUTE_PRESETS),
             "rpc_methods": ["mcp.list_tools", "mcp.call", "worker.status"],
@@ -305,7 +316,23 @@ class Worker:
                 "discord_plugin_enabled": self.mode == "standalone",
             },
             "resources": self.resources(),
+            **self._hub_caps(),
         }
+
+    def _hub_caps(self) -> dict:
+        try:
+            return self.toolbox.capabilities()
+        except Exception as e:
+            return {"hub_caps_error": redact_secrets(str(e), self.extra_secrets)}
+
+    async def _upload(self, tid: str, path: str):
+        try:
+            from worker.hubtasks import upload_artifact
+
+            out = await asyncio.to_thread(upload_artifact, self.api_base, self.secret, self.worker_id, tid, path)
+            await self.log("info", f"artifact uploaded: {os.path.basename(path)}", url=out.get("url"))
+        except Exception as e:
+            await self.log("warn", f"artifact upload failed for {os.path.basename(path)}: {redact_secrets(str(e), self.extra_secrets)}")
 
     # ---- connection loop ------------------------------------------------------------------------
     async def run(self):
@@ -376,18 +403,19 @@ class Worker:
         acked = wl["worker_acked_seq"]
         while self.unacked and self.unacked[0][0] <= acked:
             self.unacked.popleft()
-        self.ws = ws
-        await ws.send(
-            json.dumps(
-                {
-                    "type": "register",
-                    "worker_id": self.worker_id,
-                    "capabilities": await asyncio.to_thread(self.capabilities),
-                }
-            )
-        )
-        for _, m in list(self.unacked):
-            await ws.send(json.dumps({**m, "replayed": True}))
+        # Live events must not overtake the replay: until every buffered event is sent in
+        # order, self.ws stays None so new events only queue in self.unacked.
+        caps = await asyncio.to_thread(self.capabilities)
+        await ws.send(json.dumps({"type": "register", "worker_id": self.worker_id, "capabilities": caps}))
+        sent = acked
+        while True:
+            pending = [m for s, m in list(self.unacked) if s > sent]
+            if not pending:
+                break
+            for m in pending:
+                await ws.send(json.dumps({**m, "replayed": True}))
+                sent = m["seq"]
+        self.ws = ws  # no await between the empty check and this line
         await self.emit(
             "status.sync",
             state="running" if self.tasks else "idle",
@@ -606,6 +634,19 @@ class Worker:
                 for art in report["artifacts"]:
                     await self.emit("artifact", task_id=tid, **art)
                 result = report
+            elif kind == "tool.call":
+                await self.emit("task.progress", task_id=tid, percent=None, message=f"running {params.get('name')}")
+                ok, result, arts = await asyncio.to_thread(
+                    self.toolbox.run_tool, params["name"], params.get("arguments") or {}
+                )
+                if not ok:
+                    status = "failed"
+                for pth in arts:
+                    await self._upload(tid, pth)
+            elif kind == "agent.run":
+                result = await self.toolbox.run_agent(tid, params, self.emit, asyncio.sleep)
+                if not result.get("ok"):
+                    status = "failed"
             elif kind == "stream.start":
                 result = await self._stream_start(params)
             elif kind == "stream.stop":
@@ -678,6 +719,8 @@ def main():
     )
     ap.add_argument("--mode", choices=["attached", "standalone"], default="attached")
     ap.add_argument("--heartbeat", type=float, default=2.0)
+    ap.add_argument("--allow-repo", action="append", help="Repo this worker may touch (repeatable; or ALLOWED_REPOS)")
+    ap.add_argument("--repos-root", default=os.environ.get("REPOS_ROOT"), help="Open workspace: every repo under this folder")
     a = ap.parse_args()
     secret = os.environ.get("WORKER_SECRET") or (
         open(os.environ["WORKER_SECRET_FILE"], encoding="utf-8").read().strip()
@@ -686,7 +729,8 @@ def main():
     )
     if not secret:
         sys.exit("WORKER_SECRET or WORKER_SECRET_FILE required")
-    w = Worker(a.url, a.worker_id, secret, a.state_dir, a.heartbeat, mode=a.mode)
+    w = Worker(a.url, a.worker_id, secret, a.state_dir, a.heartbeat, mode=a.mode,
+               allow_repos=a.allow_repo, repos_root=a.repos_root)
 
     async def go():
         loop = asyncio.get_running_loop()

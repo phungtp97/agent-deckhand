@@ -1,0 +1,359 @@
+"""The hub's Discord bot: always-on ingress, instant ack, direct `run`, live progress, alerts.
+
+* `@bot run <repo> [agy|codex|claude] <prompt>` starts work directly (no coordinator).
+* `@bot status [task]`, `cancel <task>`, `workers`, `blocked`, `digest`, `help`.
+* Anything else goes to the coordinator inbox and is acknowledged at once.
+
+The bot also edits a progress message per task, posts screenshots and videos when a task
+ends, alerts on blocked tasks, and says so when the coordinator hasn't picked up a message.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import sys
+import threading
+import time
+from typing import Any
+
+from hub.core import HubState, NoWorker, PolicyError
+from hub.mcp import Notifier
+from hub.scheduler import digest, digest_text
+
+GATEWAY_INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15)  # GUILDS, GUILD_MESSAGES, DIRECT_MESSAGES, MESSAGE_CONTENT
+AGENTS = ("agy", "codex", "claude")
+MAX_ATTACH = 10 * 2**20  # Discord's default upload limit
+EDIT_EVERY_S = 3.0
+HELP = (
+    "**deckhand hub**\n"
+    "`run <repo> [agy|codex|claude] <prompt>`: start a coding agent now\n"
+    "`status [task]` · `cancel <task>` · `workers` · `blocked` · `digest`\n"
+    "Anything else goes to the coordinator, who answers here."
+)
+
+
+def parse_command(text: str) -> dict[str, Any]:
+    t = text.strip()
+    if not t:
+        return {"cmd": "help"}
+    head, _, rest = t.partition(" ")
+    h = head.lower()
+    if h == "run":
+        toks = rest.strip().split(None, 2)
+        if len(toks) < 2:
+            return {"cmd": "error", "error": "usage: run <repo> [agy|codex|claude] <prompt>"}
+        repo = toks[0]
+        if toks[1].lower() in AGENTS:
+            if len(toks) < 3:
+                return {"cmd": "error", "error": "missing prompt"}
+            return {"cmd": "run", "repo": repo, "agent": toks[1].lower(), "prompt": toks[2]}
+        return {"cmd": "run", "repo": repo, "agent": "agy", "prompt": rest.strip()[len(repo):].strip()}
+    if h in ("status", "cancel", "workers", "blocked", "digest", "help"):
+        return {"cmd": h, "arg": rest.strip()}
+    return {"cmd": "inbox", "text": t}
+
+
+def _chunks(text: str, n: int = 1900) -> list[str]:
+    out, cur = [], ""
+    for line in text.split("\n"):
+        while len(line) > n:
+            out.append(line[:n])
+            line = line[n:]
+        if len(cur) + len(line) + 1 > n:
+            out.append(cur)
+            cur = ""
+        cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        out.append(cur)
+    return out or [""]
+
+
+def _ago(ts: float) -> str:
+    s = max(0, int(time.time() - ts))
+    return f"{s}s" if s < 90 else f"{s // 60} min" if s < 5400 else f"{s // 3600} h"
+
+
+def progress_line(t: dict[str, Any]) -> str:
+    icon = {"queued": "⏳", "dispatched": "📤", "running": "⚙️", "resuming": "🔌", "succeeded": "✅", "failed": "❌",
+            "cancelled": "🛑"}.get(t["status"], "•")
+    p = t.get("params") or {}
+    what = f"{p.get('agent', 'agy')} on `{t['repo']}`" if t["kind"] == "agent.run" else f"`{p.get('name', t['kind'])}`"
+    s = f"{icon} `{t['task_id']}` {what} · {t['status']}"
+    if t.get("worker_id"):
+        s += f" · {t['worker_id']}"
+    prog = t.get("progress") or {}
+    if prog.get("message") and t["status"] not in ("succeeded", "failed", "cancelled"):
+        s += f"\n> {str(prog['message'])[:300]}"
+    if t.get("blocked_reason"):
+        s += f"\n⚠️ {t['blocked_reason'][:300]}"
+    res = t.get("result") or {}
+    if t["status"] in ("succeeded", "failed") and isinstance(res, dict):
+        if res.get("diff_stat"):
+            s += f"\n```\n{str(res['diff_stat'])[-600:]}\n```"
+        elif res.get("error"):
+            s += f"\n```\n{str(res['error'])[:600]}\n```"
+        if res.get("tmux_session"):
+            s += f"\nWatch: `tmux -L deckhand attach -t {res['tmux_session']}` on {t.get('worker_id')}"
+    return s
+
+
+class DiscordHubBot(Notifier):
+    def __init__(self, hub: HubState, rest, channel_id: str, allowed_user_ids: list[str], bot_token: str = "",
+                 nudge_after_s: int = 600):
+        self.hub = hub
+        self.rest = rest
+        self.channel_id = str(channel_id)
+        self.allowed = {str(u) for u in allowed_user_ids if str(u).strip()}
+        self.bot_token = bot_token
+        self.nudge_after_s = nudge_after_s
+        self.me = ""
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.stop_event = asyncio.Event()
+        self.seq = None
+        self._last_edit: dict[str, float] = {}
+        self._task_locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
+        hub.listeners.append(self._on_hub_event)
+
+    # ---- Notifier ----------------------------------------------------------------------------
+    def reply(self, inbox: dict[str, Any] | None, text: str, files: list[str]) -> dict[str, Any]:
+        ch = (inbox or {}).get("channel_id") or self.channel_id
+        ref = (inbox or {}).get("message_id")
+        sent = []
+        parts = _chunks(text)
+        small = [f for f in files if os.path.isfile(f) and os.path.getsize(f) <= MAX_ATTACH][:10]
+        for i, part in enumerate(parts):
+            payload: dict[str, Any] = {"content": part, "allowed_mentions": {"parse": []}}
+            if i == 0 and ref:
+                payload["message_reference"] = {"message_id": ref, "fail_if_not_exists": False}
+            last = i == len(parts) - 1
+            r = self.rest.send_raw_payload(ch, payload, files=small if last and small else None, timeout_s=60.0)
+            sent.append(str(r.get("id") or ""))
+        return {"posted": True, "message_ids": sent}
+
+    def post(self, text: str, channel_id: str | None = None, files: list[str] | None = None) -> dict[str, Any]:
+        return self.rest.send_raw_payload(channel_id or self.channel_id, {"content": text[:1990], "allowed_mentions": {"parse": []}},
+                                          files=files or None, timeout_s=60.0)
+
+    # ---- incoming messages -------------------------------------------------------------------
+    def is_for_me(self, msg: dict[str, Any]) -> bool:
+        a = msg.get("author") or {}
+        if a.get("bot") or str(a.get("id")) == self.me:
+            return False
+        if str(a.get("id")) not in self.allowed:
+            return False
+        dm = not msg.get("guild_id")
+        mentioned = any(str(m.get("id")) == self.me for m in msg.get("mentions") or [])
+        return dm or mentioned
+
+    def strip_mention(self, content: str) -> str:
+        return re.sub(rf"<@!?{re.escape(self.me)}>", "", content or "").strip()
+
+    def handle_message(self, msg: dict[str, Any]) -> str | None:
+        """Process one Discord message; returns the reply text (already posted by the caller)."""
+        if not self.is_for_me(msg):
+            return None
+        ch, mid = str(msg.get("channel_id")), str(msg.get("id"))
+        author = msg.get("author") or {}
+        c = parse_command(self.strip_mention(msg.get("content", "")))
+        p = self.hub.cfg.discord_principal()
+        cmd = c["cmd"]
+        if cmd == "help":
+            return HELP
+        if cmd == "error":
+            return f"⚠️ {c['error']}"
+        if cmd == "run":
+            if not c["prompt"]:
+                return "⚠️ missing prompt"
+            try:
+                t = self.hub.submit("agent.run", {"repo": c["repo"], "agent": c["agent"], "prompt": c["prompt"]}, p,
+                                    origin={"via": "discord", "channel_id": ch, "message_id": mid})
+            except (PolicyError, PermissionError) as e:
+                return f"⛔ {e}"
+            except NoWorker as e:
+                return f"🔌 {e}"
+            return None  # the progress message is posted by the task.created event
+        if cmd == "status":
+            if c["arg"]:
+                t = self.hub.store.task(c["arg"])
+                return progress_line(t) if t else f"unknown task `{c['arg']}`"
+            ts = self.hub.store.tasks(limit=8)
+            return "\n".join(progress_line(t).split("\n")[0] for t in ts) or "no tasks yet"
+        if cmd == "cancel":
+            try:
+                return progress_line(self.hub.cancel(c["arg"]))
+            except KeyError:
+                return f"unknown task `{c['arg']}`"
+        if cmd == "workers":
+            ws = self.hub.workers_view()
+            if not ws:
+                return "no worker has connected yet"
+            return "\n".join(
+                f"{'🟢' if w['online'] else '⚫'} **{w['worker_id']}** agents={','.join(w['coding_agents']) or '-'} "
+                f"android={(w['android'] or {}).get('devices', 0)} tasks={len(w['active_tasks'])}"
+                for w in ws
+            )
+        if cmd == "blocked":
+            b = self.hub.blocked()
+            return "\n".join(f"⚠️ `{t['task_id']}` {t['repo']}: {t['blocked_reason']}" for t in b[:15]) or "nothing is blocked"
+        if cmd == "digest":
+            return digest_text(digest(self.hub, 24))
+        # coordinator inbox
+        iid = self.hub.store.inbox_add("discord", c["text"], channel_id=ch, message_id=mid, author_id=str(author.get("id", "")),
+                                       author_name=str(author.get("global_name") or author.get("username") or ""))
+        last = float(self.hub.store.meta_get("coordinator_last_poll", "0") or 0)
+        note = ""
+        if not last:
+            note = " No coordinator has connected yet."
+        elif time.time() - last > self.nudge_after_s:
+            note = f" The coordinator last checked {_ago(last)} ago; it may be asleep. Your message stays in the inbox."
+        return f"📨 Got it (#{iid}), queued for the coordinator.{note}"
+
+    # ---- hub events → Discord ----------------------------------------------------------------
+    def _on_hub_event(self, event: str, task: dict[str, Any], extra: dict[str, Any]) -> None:
+        if not task or not self.loop:
+            return
+        self.loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self._task_update(event, task)))
+
+    async def _task_update(self, event: str, task: dict[str, Any]) -> None:
+        try:
+            await asyncio.to_thread(self.task_update, event, task["task_id"])
+        except Exception as e:
+            print(json.dumps({"event": "discord_update_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
+
+    def task_update(self, event: str, tid: str, force: bool = False) -> None:
+        with self._locks_guard:
+            lock = self._task_locks.setdefault(tid, threading.Lock())
+        with lock:
+            self._task_update_locked(event, tid, force)
+
+    def _task_update_locked(self, event: str, tid: str, force: bool) -> None:
+        t = self.hub.store.task(tid)
+        if not t:
+            return
+        o = t.get("origin") or {}
+        ch = o.get("channel_id") or self.channel_id
+        terminal = t["status"] in ("succeeded", "failed", "cancelled")
+        if event == "task.blocked":
+            self.post(f"⚠️ Task `{tid}` ({t['repo'] or t['kind']}) needs attention: {t['blocked_reason']}", ch)
+        if o.get("via") != "discord" and not (o.get("via") == "schedule" and terminal):
+            return
+        msg_id = o.get("status_message_id")
+        if not msg_id:
+            r = self.rest.send_raw_payload(ch, {"content": progress_line(t)[:1990], "allowed_mentions": {"parse": []},
+                                                **({"message_reference": {"message_id": o["message_id"], "fail_if_not_exists": False}}
+                                                   if o.get("message_id") else {})}, timeout_s=30.0)
+            o["status_message_id"] = str(r.get("id") or "")
+            self.hub.store.update_task(tid, origin=o)
+            self._last_edit[tid] = time.monotonic()
+        else:
+            now = time.monotonic()
+            if not (terminal or force) and now - self._last_edit.get(tid, 0) < EDIT_EVERY_S:
+                return
+            self._last_edit[tid] = now
+            self.rest.edit_raw_payload(ch, msg_id, {"content": progress_line(t)[:1990]})
+        if terminal and not o.get("final_posted"):
+            o["final_posted"] = True
+            self.hub.store.update_task(tid, origin=o)
+            arts = [a for a in t.get("artifacts") or [] if a.get("path") and os.path.isfile(a["path"])]
+            small = [a["path"] for a in arts if os.path.getsize(a["path"]) <= MAX_ATTACH][:10]
+            big = [a for a in arts if os.path.getsize(a["path"]) > MAX_ATTACH]
+            if small or big:
+                text = f"📎 `{tid}` artifacts" + "".join(f"\n{a['name']}: {a.get('url', '')}" for a in big)
+                self.post(text, ch, small)
+
+    def nudge_check(self) -> int:
+        """Tell the user when a message has waited too long for the coordinator. Returns nudges sent."""
+        last = float(self.hub.store.meta_get("coordinator_last_poll", "0") or 0)
+        now = time.time()
+        if last and now - last < self.nudge_after_s:
+            return 0
+        n = 0
+        for r in self.hub.store.inbox_waiting():
+            if r["nudged_at"] or r["source"] != "discord" or now - r["created_at"] < self.nudge_after_s:
+                continue
+            who = "No coordinator has connected yet" if not last else f"The coordinator hasn't checked in for {_ago(last)}"
+            self.rest.send_raw_payload(r["channel_id"] or self.channel_id, {
+                "content": f"⏳ {who}; message #{r['id']} is still waiting. Direct commands (`run`, `status`) work meanwhile.",
+                "message_reference": {"message_id": r["message_id"], "fail_if_not_exists": False},
+                "allowed_mentions": {"parse": []},
+            }, timeout_s=30.0)
+            self.hub.store.x("UPDATE inbox SET nudged_at=? WHERE id=?", (now, r["id"]))
+            n += 1
+        return n
+
+    # ---- gateway -----------------------------------------------------------------------------
+    async def _on_message(self, msg: dict[str, Any]) -> None:
+        try:
+            out = await asyncio.to_thread(self.handle_message, msg)
+            if out:
+                await asyncio.to_thread(self.rest.send_raw_payload, str(msg.get("channel_id")), {
+                    "content": out[:1990],
+                    "message_reference": {"message_id": str(msg.get("id")), "fail_if_not_exists": False},
+                    "allowed_mentions": {"parse": []},
+                }, None, 30.0)
+        except Exception as e:
+            print(json.dumps({"event": "discord_message_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
+
+    async def _nudge_loop(self) -> None:
+        while not self.stop_event.is_set():
+            await asyncio.sleep(60)
+            try:
+                await asyncio.to_thread(self.nudge_check)
+            except Exception:
+                pass
+
+    async def run(self) -> None:
+        import websockets
+
+        from plugins.discord.adapter import build_ssl_context
+
+        self.loop = asyncio.get_running_loop()
+        asyncio.ensure_future(self._nudge_loop())
+        backoff = 1.0
+        while not self.stop_event.is_set():
+            hb = None
+            try:
+                url = await asyncio.to_thread(self.rest.get_gateway_url)
+                async with websockets.connect(url, ssl=build_ssl_context(), max_size=2**22) as ws:
+                    hello = json.loads(await ws.recv())
+                    interval = max(5.0, int(hello["d"]["heartbeat_interval"]) / 1000.0)
+
+                    async def beat():
+                        while True:
+                            await asyncio.sleep(interval)
+                            await ws.send(json.dumps({"op": 1, "d": self.seq}))
+
+                    hb = asyncio.create_task(beat())
+                    await ws.send(json.dumps({"op": 2, "d": {"token": self.bot_token, "intents": GATEWAY_INTENTS,
+                                                             "properties": {"os": sys.platform, "browser": "deckhand-hub",
+                                                                            "device": "deckhand-hub"}}}))
+                    backoff = 1.0
+                    async for raw in ws:
+                        pkt = json.loads(raw)
+                        if pkt.get("s") is not None:
+                            self.seq = pkt["s"]
+                        op = pkt.get("op")
+                        if op == 1:
+                            await ws.send(json.dumps({"op": 1, "d": self.seq}))
+                        elif op in (7, 9):
+                            break
+                        elif op == 0:
+                            ev, d = pkt.get("t"), pkt.get("d") or {}
+                            if ev == "READY":
+                                self.me = str((d.get("user") or {}).get("id") or "")
+                                print(json.dumps({"event": "discord_ready", "bot_user_id": self.me}), flush=True)
+                            elif ev == "MESSAGE_CREATE":
+                                asyncio.ensure_future(self._on_message(d))
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                print(json.dumps({"event": "discord_gateway_retry", "error": type(e).__name__, "backoff_s": backoff}),
+                      file=sys.stderr, flush=True)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 60.0)
+            finally:
+                if hb:
+                    hb.cancel()

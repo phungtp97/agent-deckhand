@@ -83,6 +83,10 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         "--heartbeat",
         str(args.heartbeat),
     ]
+    for r in args.allow_repo or ():
+        argv += ["--allow-repo", r]
+    if args.repos_root:
+        argv += ["--repos-root", args.repos_root]
     old = sys.argv
     sys.argv = argv
     try:
@@ -343,6 +347,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_conn.add_argument("--state-dir", default=os.environ.get("STATE_DIR", DEFAULT_STATE_DIR))
     p_conn.add_argument("--mode", choices=["attached", "standalone"], default="attached")
     p_conn.add_argument("--heartbeat", type=float, default=2.0)
+    p_conn.add_argument("--allow-repo", action="append", help="Repo this worker may touch (repeatable)")
+    p_conn.add_argument("--repos-root", default=os.environ.get("REPOS_ROOT"), help="Open workspace: every repo under this folder")
     p_conn.set_defaults(func=_cmd_connect)
 
     p_srv = sub.add_parser("serve", help="Run standalone HTTP API + Streamable HTTP MCP server (VPS/Tailscale/SSH)")
@@ -402,6 +408,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Check system binaries, Python deps, and available presets")
     p_doc.add_argument("--json", action="store_true")
     p_doc.set_defaults(func=_cmd_doctor)
+
+    from hub.cli import add_parser as add_hub_parser
+
+    add_hub_parser(sub)
 
     return ap
 

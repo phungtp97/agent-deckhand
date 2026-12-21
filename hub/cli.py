@@ -1,0 +1,176 @@
+"""`deckhand hub ...`: init, start, token, status."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import secrets
+import signal
+import subprocess
+import sys
+
+from hub.config import DEFAULT_CONFIG_PATH, PROFILES, HubConfig, is_private_bind
+
+
+def _tailscale_ip() -> str | None:
+    try:
+        out = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=5).stdout.strip()
+        return out.splitlines()[0] if out else None
+    except Exception:
+        return None
+
+
+def cmd_init(a: argparse.Namespace) -> int:
+    cfg = HubConfig.load(a.config)
+    cfg.enabled = True
+    cfg.profile = a.profile
+    prof = PROFILES[a.profile]
+    if a.bind:
+        cfg.bind = a.bind
+    elif prof["bind"] == "tailscale":
+        ip = _tailscale_ip()
+        if not ip:
+            print("Tailscale IP not found: install Tailscale and run `tailscale up`, or pass --bind.", file=sys.stderr)
+            return 2
+        cfg.bind = ip
+    else:
+        cfg.bind = prof["bind"]
+    if not is_private_bind(cfg.bind):
+        print(f"refusing bind {cfg.bind}: use 127.0.0.1 or a Tailscale IP", file=sys.stderr)
+        return 2
+    cfg.public_mcp = bool(prof["public_mcp"])
+    cfg.discord = {**(cfg.discord or {}), "enabled": bool(prof["discord"]) and bool(a.discord_channel)}
+    if a.discord_channel:
+        cfg.discord.update(channel_id=a.discord_channel, token_file=a.discord_token_file or os.path.join(cfg.data_dir, "discord.token"),
+                           allowed_user_ids=[u for u in (a.discord_users or "").split(",") if u.strip()])
+    if a.timezone:
+        cfg.timezone = a.timezone
+    if a.public_url:
+        cfg.public_base_url = a.public_url
+    cfg.private_base_url = f"http://{cfg.bind}:{cfg.api_port}"
+    if a.sensitive:
+        cfg.sensitive_repos = [r.strip() for r in a.sensitive.split(",") if r.strip()]
+    os.makedirs(cfg.data_dir, mode=0o700, exist_ok=True)
+    sec_path = cfg.worker_secret_file or os.path.join(cfg.data_dir, "worker.secret")
+    if not os.path.isfile(sec_path):
+        with open(sec_path, "w", encoding="utf-8") as f:
+            f.write(secrets.token_urlsafe(48))
+        os.chmod(sec_path, 0o600)
+    cfg.worker_secret_file = sec_path
+    cfg.save(a.config)
+    print(json.dumps({
+        "config": a.config,
+        "profile": cfg.profile,
+        "worker_url": f"ws://{cfg.bind}:{cfg.worker_port}/worker",
+        "api": cfg.private_base_url,
+        "public_mcp_local": f"http://127.0.0.1:{cfg.public_mcp_port}/mcp" if cfg.public_mcp else None,
+        "worker_secret_file": sec_path,
+        "next": [
+            "deckhand hub token add --name muse --repos <personal repos>",
+            "copy the worker secret to each Mac (scp), then: deckhand connect --url ws://<hub>:8700/worker",
+            f"tailscale funnel --bg --set-path /mcp http://127.0.0.1:{cfg.public_mcp_port}/mcp" if cfg.public_mcp else "",
+            "deckhand hub start",
+        ],
+    }, indent=2))
+    return 0
+
+
+def cmd_token(a: argparse.Namespace) -> int:
+    cfg = HubConfig.load(a.config)
+    if a.action == "add":
+        repos = [r.strip() for r in (a.repos or "*").split(",") if r.strip()]
+        deny = [r.strip() for r in (a.deny or "").split(",") if r.strip()]
+        tok = cfg.add_token(a.name, repos, deny, a.allow_sensitive)
+        cfg.save(a.config)
+        print(json.dumps({"name": a.name, "token": tok, "repos": repos, "note": "Shown once. Store it in the coordinator's secret vault."}, indent=2))
+    elif a.action == "list":
+        print(json.dumps([{k: v for k, v in t.items() if k != "sha256"} for t in cfg.tokens], indent=2))
+    elif a.action == "remove":
+        cfg.tokens = [t for t in cfg.tokens if t.get("name") != a.name]
+        cfg.save(a.config)
+        print(json.dumps({"removed": a.name}))
+    return 0
+
+
+def cmd_start(a: argparse.Namespace) -> int:
+    cfg = HubConfig.load(a.config)
+    if not cfg.enabled:
+        print(f"hub is disabled in {a.config}; run `deckhand hub init` first", file=sys.stderr)
+        return 2
+    from hub.server import Hub
+
+    secret = cfg.worker_secret()
+    bot = None
+    hub = Hub(cfg, secret)
+    d = cfg.discord or {}
+    if d.get("enabled"):
+        from hub.discord import DiscordHubBot
+        from plugins.discord.adapter import DiscordRestClient
+
+        tok_path = d.get("token_file") or os.path.join(cfg.data_dir, "discord.token")
+        token = os.environ.get("DISCORD_BOT_TOKEN") or (open(tok_path).read().strip() if os.path.isfile(tok_path) else "")
+        if not token:
+            print(f"Discord is enabled but no token at {tok_path}", file=sys.stderr)
+            return 2
+        bot = DiscordHubBot(hub.state, DiscordRestClient(token, extra_secrets=(secret,)), d["channel_id"],
+                            d.get("allowed_user_ids") or [], token, cfg.coordinator_nudge_after_s)
+        hub.notifier = bot
+        hub.mcp.notifier = bot
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        stop = asyncio.Event()
+        for s in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(s, stop.set)
+        extra = [bot.run()] if bot else []
+        if bot:
+            bot.loop = loop
+        runner = asyncio.create_task(hub.serve(extra=extra))
+        await stop.wait()
+        runner.cancel()
+        hub.shutdown()
+
+    asyncio.run(main())
+    return 0
+
+
+def cmd_status(a: argparse.Namespace) -> int:
+    import urllib.request
+
+    cfg = HubConfig.load(a.config)
+    url = f"http://{cfg.bind}:{cfg.api_port}/api/state"
+    with urllib.request.urlopen(url, timeout=5) as r:
+        st = json.loads(r.read())
+    print(json.dumps({"workers": [(w["worker_id"], w["online"]) for w in st["workers"]],
+                      "active": [(t["task_id"], t["status"]) for t in st["tasks"] if t["status"] not in ("succeeded", "failed", "cancelled")],
+                      "blocked": [(t["task_id"], t["blocked_reason"]) for t in st["blocked"]],
+                      "inbox_waiting": len(st["inbox_waiting"]), "coordinator": st["coordinator"]}, indent=2))
+    return 0
+
+
+def add_parser(sub) -> None:
+    p = sub.add_parser("hub", help="Run the hub: workers, tasks, coordinator inbox, Discord bot, schedules")
+    p.add_argument("--config", default=os.environ.get("DECKHAND_HUB_CONFIG", DEFAULT_CONFIG_PATH))
+    hs = p.add_subparsers(dest="hub_cmd", required=True)
+    i = hs.add_parser("init", help="Create or update the hub config and worker secret, and switch the hub on")
+    i.add_argument("--profile", choices=sorted(PROFILES), default="personal")
+    i.add_argument("--bind", help="Default: Tailscale IP (personal) or 127.0.0.1 (xfarm)")
+    i.add_argument("--discord-channel")
+    i.add_argument("--discord-users", help="Comma-separated Discord user IDs allowed to use the bot")
+    i.add_argument("--discord-token-file")
+    i.add_argument("--timezone", help="e.g. Asia/Ho_Chi_Minh (for schedules)")
+    i.add_argument("--public-url", help="Funnel URL, e.g. https://hub.<tailnet>.ts.net")
+    i.add_argument("--sensitive", help="Comma-separated repos no coordinator token may reach")
+    i.set_defaults(func=cmd_init)
+    t = hs.add_parser("token", help="Coordinator tokens (MCP bearer) with repo scope")
+    t.add_argument("action", choices=["add", "list", "remove"])
+    t.add_argument("--name", default="muse")
+    t.add_argument("--repos", help="Comma-separated repos in scope ('*' = all non-sensitive)")
+    t.add_argument("--deny", help="Comma-separated repos to exclude")
+    t.add_argument("--allow-sensitive", action="store_true")
+    t.set_defaults(func=cmd_token)
+    s = hs.add_parser("start", help="Run the hub in the foreground (systemd/launchd run this)")
+    s.set_defaults(func=cmd_start)
+    st = hs.add_parser("status", help="Workers, active and blocked tasks")
+    st.set_defaults(func=cmd_status)

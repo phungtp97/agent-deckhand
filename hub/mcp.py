@@ -1,0 +1,336 @@
+"""The coordinator contract: hub MCP tools, provider-neutral.
+
+Any MCP client can coordinate (Muse today, a local or approved AI for xFarm). Two groups:
+
+* hub tools: inbox_next, reply, run, delegate, task_status, task_log, task_cancel,
+  blocked_list, task_unblock, workers, schedule_add/list/remove, digest;
+* worker tools: the worker MCP tools from worker/tools.py, each with an optional
+  `worker_id`, run on a worker as a `tool.call` task. `delegate_agent` becomes `agent.run`.
+
+Slow calls return a `task_id` after `sync_wait_s` so clients with short per-call
+timeouts (Muse: 45 s) never hang.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import time
+import uuid
+from typing import Any, Callable
+
+from hub.config import Principal
+from hub.core import HubState, NoWorker, PolicyError, public_task
+from hub.store import TERMINAL
+from worker.tools import MCP_TOOLS as WORKER_TOOLS
+
+SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+SKIP_WORKER_TOOLS = {"task_status", "dashboard_view"}  # the hub has its own task_status
+
+_WID = {"worker_id": {"type": "string", "description": "Run on this worker. Omit to let the hub pick one that fits."}}
+
+HUB_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "inbox_next",
+        "description": "Take the oldest unanswered message for the coordinator (Discord mentions, scheduled prompts). "
+        "Returns {empty:true} when there is nothing. A message you don't reply to comes back after the lease.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "reply",
+        "description": "Answer an inbox message (posted as a reply in Discord), or post to the default channel when inbox_id is omitted. "
+        "attach_task_artifacts attaches that task's screenshots/videos.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "inbox_id": {"type": "integer"},
+                "attach_task_artifacts": {"type": "string", "description": "task_id whose artifacts to attach"},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "run",
+        "description": "Start a coding agent (agy, codex, claude) on a repo with a prompt, on a worker that has it. "
+        "The same direct path as `@bot run`. Returns a task_id; follow it with task_status / task_log.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo": {"type": "string"},
+                "prompt": {"type": "string"},
+                "agent": {"type": "string", "enum": ["agy", "codex", "claude"], "default": "agy"},
+                "branch": {"type": "string", "description": "Work branch (never main/master/release)."},
+                "model": {"type": "string"},
+                "timeout_s": {"type": "integer", "default": 1800},
+                "queue": {"type": "boolean", "default": False, "description": "Wait for a fitting worker instead of failing now."},
+                **_WID,
+            },
+            "required": ["repo", "prompt"],
+        },
+    },
+    {
+        "name": "delegate",
+        "description": "Run any worker tool by name on a worker (generic form of the worker tools below).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"tool": {"type": "string"}, "arguments": {"type": "object"}, **_WID},
+            "required": ["tool"],
+        },
+    },
+    {
+        "name": "task_status",
+        "description": "One task (with task_id) or the 25 most recent tasks.",
+        "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}}},
+    },
+    {
+        "name": "task_log",
+        "description": "A task's log tail, progress, result, artifacts and flags. Use it to check what an agent claims.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "string"}, "tail": {"type": "integer", "default": 100}},
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "task_cancel",
+        "description": "Cancel a task.",
+        "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]},
+    },
+    {
+        "name": "blocked_list",
+        "description": "Tasks that need attention: waiting for input, stalled, repeated failure, guard refusal, "
+        "or an agent claim that the evidence doesn't support.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "task_unblock",
+        "description": "Clear a task's blocked mark after you handled it (retry, re-prompt, or asked the owner).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "string"}, "note": {"type": "string"}},
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "workers",
+        "description": "Workers, online state and what each can do (agents, Android devices, Flutter, repos).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "digest",
+        "description": "Summary of the last N hours: finished, failed, blocked, running, workers, waiting messages.",
+        "inputSchema": {"type": "object", "properties": {"hours": {"type": "number", "default": 24}}},
+    },
+    {
+        "name": "schedule_add",
+        "description": "Add a recurring job (5-field cron, hub timezone). action.type: "
+        "'run' {repo, prompt, agent}, 'delegate' {tool, arguments}, 'inbox' {text} (a prompt for the coordinator), "
+        "or 'digest' {hours} (posted to Discord).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "cron": {"type": "string"}, "action": {"type": "object"}},
+            "required": ["name", "cron", "action"],
+        },
+    },
+    {"name": "schedule_list", "description": "Scheduled jobs.", "inputSchema": {"type": "object", "properties": {}}},
+    {
+        "name": "schedule_remove",
+        "description": "Remove a scheduled job.",
+        "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+    },
+]
+
+
+def _worker_tool_schemas() -> list[dict[str, Any]]:
+    out = []
+    for t in WORKER_TOOLS:
+        if t["name"] in SKIP_WORKER_TOOLS:
+            continue
+        t2 = copy.deepcopy(t)
+        props = t2.setdefault("inputSchema", {}).setdefault("properties", {})
+        props.update(copy.deepcopy(_WID))
+        t2["description"] = "[worker] " + t2.get("description", "")
+        out.append(t2)
+    return out
+
+
+ALL_TOOLS = HUB_TOOLS + _worker_tool_schemas()
+WORKER_TOOL_NAMES = {t["name"] for t in WORKER_TOOLS} - SKIP_WORKER_TOOLS
+
+
+class Notifier:
+    """Where replies and alerts go. The Discord bot implements it; without Discord they are only recorded."""
+
+    def reply(self, inbox: dict[str, Any] | None, text: str, files: list[str]) -> dict[str, Any]:
+        return {"posted": False, "note": "no chat connected; reply recorded only"}
+
+
+def text_result(data: Any, is_error: bool = False) -> dict[str, Any]:
+    return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, default=str)}], "isError": is_error}
+
+
+class HubMcp:
+    def __init__(self, hub: HubState, notifier: Notifier | None = None, digest_fn: Callable[[float], dict] | None = None):
+        self.hub = hub
+        self.notifier = notifier or Notifier()
+        self.digest_fn = digest_fn
+
+    # ---- JSON-RPC ----------------------------------------------------------------------------
+    def handle_rpc(self, req: dict[str, Any], principal: Principal) -> tuple[int, dict[str, Any] | None, dict[str, str]]:
+        """Returns (http_status, body or None for 202, extra headers)."""
+        rid = req.get("id")
+        method = req.get("method", "")
+        params = req.get("params") or {}
+        if rid is None or method.startswith("notifications/"):
+            return 202, None, {}
+        if method == "ping":
+            return 200, {"jsonrpc": "2.0", "id": rid, "result": {}}, {}
+        if method == "initialize":
+            want = str(params.get("protocolVersion") or "")
+            ver = want if want in SUPPORTED_MCP_VERSIONS else "2025-06-18"
+            return (
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "result": {
+                        "protocolVersion": ver,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "deckhand-hub", "version": "0.1.0"},
+                        "instructions": "Coordinator contract: poll inbox_next, answer with reply, start work with run, "
+                        "watch blocked_list and task_log. If workers() shows nobody online, say the machines are off.",
+                    },
+                },
+                {"Mcp-Session-Id": uuid.uuid4().hex},
+            )
+        if method == "tools/list":
+            return 200, {"jsonrpc": "2.0", "id": rid, "result": {"tools": ALL_TOOLS}}, {}
+        if method == "tools/call":
+            res = self.call(str(params.get("name", "")), params.get("arguments") or {}, principal)
+            return 200, {"jsonrpc": "2.0", "id": rid, "result": res}, {}
+        return 200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}, {}
+
+    # ---- tools -------------------------------------------------------------------------------
+    def call(self, name: str, a: dict[str, Any], principal: Principal) -> dict[str, Any]:
+        try:
+            return text_result(self._call(name, a, principal))
+        except (PolicyError, PermissionError) as e:
+            return text_result({"error": str(e), "code": 403}, True)
+        except NoWorker as e:
+            return text_result({"error": str(e), "code": "no_worker"}, True)
+        except KeyError as e:
+            return text_result({"error": f"missing or unknown: {e}"}, True)
+        except Exception as e:
+            return text_result({"error": f"{type(e).__name__}: {e}"}, True)
+
+    def _call(self, name: str, a: dict[str, Any], p: Principal) -> Any:
+        hub, st = self.hub, self.hub.store
+        if name == "inbox_next":
+            st.meta_set("coordinator_last_poll", str(time.time()))
+            st.meta_set("coordinator_name", p.name)
+            row = st.inbox_claim(p.name, hub.cfg.inbox_lease_s)
+            if not row:
+                return {"empty": True}
+            return {
+                "inbox_id": row["id"],
+                "from": row["author_name"] or row["author_id"],
+                "source": row["source"],
+                "text": row["content"],
+                "received_at": row["created_at"],
+                "waiting_s": round(time.time() - row["created_at"]),
+            }
+        if name == "reply":
+            inbox = st.inbox_get(int(a["inbox_id"])) if a.get("inbox_id") is not None else None
+            files: list[str] = []
+            if a.get("attach_task_artifacts"):
+                t = st.task(str(a["attach_task_artifacts"]))
+                files = [x["path"] for x in (t or {}).get("artifacts") or [] if x.get("path")]
+            out = self.notifier.reply(inbox, str(a["text"]), files)
+            st.add_event(None, None, "reply", {"inbox_id": a.get("inbox_id"), "text": str(a["text"])[:4000], "by": p.name})
+            if inbox:
+                st.x("UPDATE inbox SET replied_at=? WHERE id=?", (time.time(), inbox["id"]))
+            return {"ok": True, **out}
+        if name == "run":
+            params = {k: a[k] for k in ("repo", "prompt", "agent", "branch", "model", "timeout_s") if a.get(k) is not None}
+            params.setdefault("agent", "agy")
+            t = hub.submit("agent.run", params, p, a.get("worker_id"), origin={"via": "mcp", "by": p.name}, queue=bool(a.get("queue")))
+            return {"task_id": t["task_id"], "worker_id": t["worker_id"], "status": t["status"], "poll_tool": "task_status"}
+        if name == "delegate":
+            return self._worker_tool(str(a["tool"]), dict(a.get("arguments") or {}), a.get("worker_id"), p)
+        if name == "task_status":
+            if a.get("task_id"):
+                t = st.task(str(a["task_id"]))
+                if not t:
+                    raise KeyError(a["task_id"])
+                return public_task(t)
+            return {"tasks": [public_task(t) for t in st.tasks(limit=25)]}
+        if name == "task_log":
+            return hub.task_log(str(a["task_id"]), int(a.get("tail", 100)))
+        if name == "task_cancel":
+            return public_task(hub.cancel(str(a["task_id"])))
+        if name == "blocked_list":
+            return {"blocked": [public_task(t) for t in hub.blocked()]}
+        if name == "task_unblock":
+            return public_task(hub.unblock(str(a["task_id"]), str(a.get("note") or "")))
+        if name == "workers":
+            ws = hub.workers_view()
+            return {"workers": ws, "online": sum(1 for w in ws if w["online"]),
+                    "note": "" if any(w["online"] for w in ws) else "No worker is online: the machines are off."}
+        if name == "digest":
+            if not self.digest_fn:
+                raise RuntimeError("digest unavailable")
+            return self.digest_fn(float(a.get("hours", 24)))
+        if name == "schedule_add":
+            from hub.scheduler import add_schedule
+
+            return add_schedule(st, str(a["name"]), str(a["cron"]), dict(a["action"]), p.name)
+        if name == "schedule_list":
+            return {"schedules": st.q("SELECT * FROM schedules ORDER BY created_at")}
+        if name == "schedule_remove":
+            n = st.x("DELETE FROM schedules WHERE id=?", (str(a["id"]),))
+            return {"removed": bool(n)}
+        if name in WORKER_TOOL_NAMES:
+            args = dict(a)
+            wid = args.pop("worker_id", None)
+            return self._worker_tool(name, args, wid, p)
+        raise KeyError(f"tool '{name}'")
+
+    def _worker_tool(self, tool: str, args: dict[str, Any], wid: str | None, p: Principal) -> Any:
+        if tool not in WORKER_TOOL_NAMES:
+            raise KeyError(f"worker tool '{tool}'")
+        if tool == "delegate_agent":
+            params = {k: args[k] for k in ("repo", "prompt", "agent", "branch", "model", "timeout_s") if args.get(k) is not None}
+            params.setdefault("agent", "agy")
+            t = self.hub.submit("agent.run", params, p, wid, origin={"via": "mcp", "by": p.name})
+            return {"task_id": t["task_id"], "worker_id": t["worker_id"], "status": t["status"], "poll_tool": "task_status"}
+        t = self.hub.submit("tool.call", {"name": tool, "arguments": args}, p, wid, origin={"via": "mcp", "by": p.name})
+        return self.wait(t["task_id"], self.hub.cfg.sync_wait_s)
+
+    def wait(self, tid: str, wait_s: float) -> dict[str, Any]:
+        deadline = time.monotonic() + max(0.0, wait_s)
+        while True:
+            t = self.hub.store.task(tid)
+            if t and t["status"] in TERMINAL:
+                out = {"task_id": tid, "worker_id": t["worker_id"], "status": t["status"], "result": _unwrap(t.get("result"))}
+                if t.get("artifacts"):
+                    out["artifacts"] = t["artifacts"]
+                if t.get("blocked_reason"):
+                    out["blocked_reason"] = t["blocked_reason"]
+                return out
+            if time.monotonic() >= deadline:
+                return {"task_id": tid, "worker_id": (t or {}).get("worker_id"), "status": (t or {}).get("status"),
+                        "note": f"still running after {wait_s:.0f}s", "poll_tool": "task_status"}
+            time.sleep(0.2)
+
+
+def _unwrap(res: Any) -> Any:
+    """A worker tool result is MCP-shaped ({content:[{text: json}]}); hand back the JSON inside."""
+    if isinstance(res, dict) and isinstance(res.get("content"), list):
+        texts = [c.get("text", "") for c in res["content"] if isinstance(c, dict) and c.get("type") == "text"]
+        if len(texts) == 1:
+            try:
+                return json.loads(texts[0])
+            except ValueError:
+                return texts[0]
+        return texts
+    return res
