@@ -458,3 +458,15 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProgressLineUnit(unittest.TestCase):
+    def test_failed_agent_shows_exit_and_tail(self):
+        from hub.discord import progress_line
+
+        t = {"task_id": "t-1", "kind": "agent.run", "repo": "r", "status": "failed", "worker_id": "w",
+             "params": {"agent": "agy"}, "result": {"ok": False, "exit_code": 2, "output_tail": "a\nnot logged in"}}
+        line = progress_line(t)
+        self.assertIn("exit 2", line)
+        self.assertIn("not logged in", line)
+

@@ -105,6 +105,10 @@ def progress_line(t: dict[str, Any]) -> str:
             s += f"\n```\n{str(res['diff_stat'])[-600:]}\n```"
         elif res.get("error"):
             s += f"\n```\n{str(res['error'])[:600]}\n```"
+        elif t["status"] == "failed" and (res.get("output_tail") or res.get("exit_code") is not None):
+            tail = "\n".join(str(res.get("output_tail") or "").splitlines()[-12:])[-900:]
+            code = "timed out" if res.get("timed_out") else f"exit {res.get('exit_code')}"
+            s += f"\n{code}" + (f"\n```\n{tail}\n```" if tail.strip() else " (no output)")
         if res.get("tmux_session"):
             s += f"\nWatch: `tmux -L deckhand attach -t {res['tmux_session']}` on {t.get('worker_id')}"
     return s
