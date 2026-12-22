@@ -1402,6 +1402,20 @@ class WatchUnit(unittest.TestCase):
         self.assertTrue(aw.worker_alert("mac-b", {"key": "sleep", "message": "😴 asleep for 16 min"}))
         self.assertEqual(len(posted), n + 1)
 
+    def test_auto_update_one_message(self):
+        from hub.control import AlertWatch
+        st = HubState(cfg_for(self.tmp), Store(":memory:"), SECRET)
+        posted, edits = [], []
+        aw = AlertWatch(st, lambda text, comps: posted.append(text) or {"id": "U1"},
+                        edit=lambda mid, text, comps: edits.append((mid, text)))
+        aw.worker_alert("mac-b", {"key": "update", "message": "🔄 runs `a`, hub runs `b`: updating it automatically"})
+        aw.worker_alert("mac-b", {"key": "version", "message": "⬆️ now runs `b` (was `a`)"})
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(edits[0][0], "U1")
+        self.assertIn("now runs `b`", edits[0][1])
+        aw.worker_alert("mac-b", {"key": "version", "message": "⬆️ now runs `c` (was `b`)"})  # a manual update: its own message
+        self.assertEqual(len(posted), 2)
+
     def test_offline_once_then_edited(self):
         from hub.control import AlertWatch
         st = HubState(cfg_for(self.tmp), Store(":memory:"), SECRET)

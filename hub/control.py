@@ -773,8 +773,24 @@ class AlertWatch:
         if last_msg == msg and time.time() - float(last_ts or 0) < self.repeat_after_s:
             return False  # same thing again too soon
         st.meta_set(mk, f"{msg}|{time.time()}")
-        self.post(f"{'⚠️' if a.get('level') == 'warn' else 'ℹ️'} **{wid}** · {msg}"[:1990],
-                  rows(button("Worker", f"w:{wid}", "🖥️", PRIMARY), button("Control panel", "home", "🎛️")))
+        text = f"{'⚠️' if a.get('level') == 'warn' else 'ℹ️'} **{wid}** · {msg}"[:1990]
+        comps = rows(button("Worker", f"w:{wid}", "🖥️", PRIMARY), button("Control panel", "home", "🎛️"))
+        if key == "version" and self.edit:  # "updating it automatically" → the same message says it's done
+            try:
+                um = json.loads(st.meta_get(f"upmsg:{wid}", "") or "{}")
+            except ValueError:
+                um = {}
+            st.meta_set(f"upmsg:{wid}", "")
+            if um.get("mid") and time.time() - float(um.get("at") or 0) < 3600:
+                try:
+                    self.edit(um["mid"], text, comps)
+                    return True
+                except Exception:
+                    pass
+        r = self.post(text, comps)
+        if key == "update":
+            mid = str((r or {}).get("id") or "") if isinstance(r, dict) else ""
+            st.meta_set(f"upmsg:{wid}", json.dumps({"mid": mid, "at": time.time()}))
         return True
 
     def _once(self, key: str, value: str) -> bool:
