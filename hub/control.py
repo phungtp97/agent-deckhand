@@ -12,7 +12,7 @@ is checked against the allowed Discord user ids. Fast views answer with UPDATE_M
 slow ones (anything that asks a worker) first show "⏳ …", then edit the message when done.
 Destructive actions (cancel, update) ask for confirmation first.
 
-`AlertWatch` posts on its own: a worker offline for 10 min (and back), low disk on the hub or a
+`AlertWatch` posts on its own: a worker offline for 30 min (one message, edited when it is back), low disk on the hub or a
 worker, and a new hub version.
 """
 from __future__ import annotations
@@ -38,6 +38,15 @@ SLOW_TIMEOUT_S = {"doctor": 90, "repos": 60, "cleanup": 60, "update": 420, "scre
 
 
 # ---- small helpers -------------------------------------------------------------------------------
+def _dur_s(s: float) -> str:
+    s = max(0, int(s))
+    if s < 5400:
+        return f"{max(1, s // 60)} min"
+    if s < 172800:
+        return f"{s // 3600} h {s % 3600 // 60} min"
+    return f"{s // 86400} d"
+
+
 def ago(ts: float | None) -> str:
     if not ts:
         return "never"
@@ -736,13 +745,14 @@ class ControlPanel:
 
 # ---- alerts --------------------------------------------------------------------------------------
 class AlertWatch:
-    """Posts by itself: worker offline > 10 min and back, low disk, new hub version."""
+    """Posts by itself: worker offline > 30 min (one message, edited when it is back), low disk, new hub version."""
 
     def __init__(self, hub: HubState, post: Callable[[str, list[dict[str, Any]] | None], Any],
-                 offline_after_s: int = 600, update_every_s: int = 6 * 3600, off: list[str] | None = None,
-                 repeat_after_s: int = 600):
+                 offline_after_s: int = 1800, update_every_s: int = 6 * 3600, off: list[str] | None = None,
+                 repeat_after_s: int = 600, edit: Callable[[str, str, list[dict[str, Any]] | None], Any] | None = None):
         self.hub = hub
         self.post = post
+        self.edit = edit
         self.off = set(off or [])
         self.repeat_after_s = repeat_after_s
         self.offline_after_s = offline_after_s
@@ -753,6 +763,8 @@ class AlertWatch:
         key = str(a.get("key") or "other")
         if key.split(":")[0] in self.off:
             return False
+        if key == "sleep" and not any(t["worker_id"] == wid for t in self.hub.store.active_tasks()):
+            return False  # a laptop sleeping is normal; it only matters when it slept through a task
         msg = str(a.get("message") or "")
         st = self.hub.store
         mk = f"alertmsg:{wid}:{key}"
@@ -784,10 +796,31 @@ class AlertWatch:
                 pass
             elif not w["online"] and w["last_seen"] and now - float(w["last_seen"]) > self.offline_after_s:
                 if self._once(off_key, str(int(float(w["last_seen"])))):
-                    sent.append(f"⚫ **{wid}** has been offline since {ago(w['last_seen'])}. Tasks for it wait or go to another worker.")
+                    since = time.strftime("%H:%M", time.localtime(float(w["last_seen"])))
+                    r = self.post(f"⚫ **{wid}** is offline since {since} ({ago(w['last_seen'])}). Tasks for it wait or go "
+                                  "to another worker.", rows(button("Control panel", "home", "🎛️", PRIMARY)))
+                    mid = str((r or {}).get("id") or "") if isinstance(r, dict) else ""
+                    st.meta_set(f"offmsg:{wid}", json.dumps({"mid": mid, "since": float(w["last_seen"])}))
+                    sent.append(f"offline {wid}")
             elif w["online"] and st.meta_get(f"alert:{off_key}", ""):
                 st.meta_set(f"alert:{off_key}", "")
-                sent.append(f"🟢 **{wid}** is back online.")
+                try:
+                    om = json.loads(st.meta_get(f"offmsg:{wid}", "") or "{}")
+                except ValueError:
+                    om = {}
+                st.meta_set(f"offmsg:{wid}", "")
+                gone = _dur_s(now - float(om.get("since") or now))
+                text = f"🟢 **{wid}** was offline for {gone}; back online at {time.strftime('%H:%M', time.localtime(now))}."
+                done = False
+                if om.get("mid") and self.edit:
+                    try:
+                        self.edit(om["mid"], text, rows(button("Control panel", "home", "🎛️")))
+                        done = True
+                    except Exception:
+                        done = False
+                if not done:
+                    self.post(text, rows(button("Control panel", "home", "🎛️", PRIMARY)))
+                sent.append(f"online {wid}")
             free = (w["resources"] or {}).get("disk_free_gib")
             if "disk" not in self.off and w["online"] and free is not None and float(free) < 5 and self._once(f"wdisk:{wid}", time.strftime("%Y-%m-%d")):
                 sent.append(f"💾 **{wid}** is low on disk: {free} GiB free. Try 🧹 **Cleanup** in the panel.")
@@ -806,5 +839,7 @@ class AlertWatch:
             except Exception:
                 pass
         for text in sent:
+            if text.startswith(("offline ", "online ")):
+                continue  # already posted (or edited) above
             self.post(text, rows(button("Control panel", "home", "🎛️", PRIMARY)))
         return sent

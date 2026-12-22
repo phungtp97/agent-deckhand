@@ -26,6 +26,7 @@ from hub.store import TERMINAL
 from worker.tools import MCP_TOOLS as WORKER_TOOLS
 
 SECRET_RE = re.compile(r"dh[ksj]_[A-Za-z0-9_-]{16,}|[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|-----BEGIN [A-Z ]*PRIVATE KEY")
+GAP_LOG_S = 120.0
 WAIT_DEFAULT_S, WAIT_MAX_S, WAIT_TICK_S, LISTEN_GRACE_S = 35.0, 40.0, 0.5, 60.0
 QUIET_TOOLS = {"inbox_peek", "inbox_wait", "inbox_next", "reply", "acknowledge", "progress", "initialize"}
 TOOL_ICONS = {"run": "▶️", "task_status": "🔎", "task_wait": "⏳", "task_log": "📜", "workers": "🖥️", "worker_status": "🖥️",
@@ -363,8 +364,7 @@ class HubMcp:
         if name == "inbox_peek":
             prev_peek = float(st.meta_get(f"last_peek:{p.name}", "0") or 0)
             st.meta_set(f"last_peek:{p.name}", str(time.time()))
-            st.meta_set("coordinator_last_poll", str(time.time()))
-            st.meta_set("coordinator_name", p.name)
+            self._checked_in(p)
             now = time.time()
             waiting = [r for r in st.inbox_waiting() if not r["claimed_at"] or r["claimed_at"] < now - hub.cfg.inbox_lease_s]
             blocked = hub.blocked()
@@ -465,10 +465,26 @@ class HubMcp:
             return self._worker_tool(name, args, wid, p)
         raise KeyError(f"tool '{name}'")
 
+    def _checked_in(self, p: Principal) -> None:
+        """Record that the coordinator is alive; a silence longer than GAP_LOG_S goes to the log (not to chat)."""
+        st, now = self.hub.store, time.time()
+        prev = float(st.meta_get("coordinator_last_poll", "0") or 0)
+        st.meta_set("coordinator_last_poll", str(now))
+        st.meta_set("coordinator_name", p.name)
+        if prev and now - prev > GAP_LOG_S:
+            gap = {"coordinator": p.name, "silent_from": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(prev)),
+                   "back_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)), "gap_s": round(now - prev),
+                   "waiting": len(st.inbox_waiting())}
+            print(json.dumps({"event": "coordinator_gap", **gap}), file=sys.stderr, flush=True)
+            try:
+                gaps = json.loads(st.meta_get("coordinator_gaps", "") or "[]")
+            except ValueError:
+                gaps = []
+            st.meta_set("coordinator_gaps", json.dumps((gaps + [gap])[-50:]))
+
     def _next(self, p: Principal) -> dict[str, Any]:
         hub, st = self.hub, self.hub.store
-        st.meta_set("coordinator_last_poll", str(time.time()))
-        st.meta_set("coordinator_name", p.name)
+        self._checked_in(p)
         row = st.inbox_claim(p.name, hub.cfg.inbox_lease_s)
         if not row:
             return {"empty": True}

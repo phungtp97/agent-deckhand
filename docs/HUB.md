@@ -109,7 +109,7 @@ xfarm profile: run `scripts/hub-install.sh xfarm`. Everything stays on 127.0.0.1
 - In the bot's own channel you don't need to mention it: every message from an allowed user goes to the coordinator (commands such as `run` or `control` still need the mention, so nothing runs by accident). Set `"listen_all": false` in the hub config's `discord` block to require the mention everywhere. A message that needs no answer (a note, an unfinished thought) gets a 👍 from the coordinator instead of a reply.
 - While the coordinator works on your message, a "💭 Working on it… 12s" message under it lists the tools it calls and the short notes it sends with `progress`; its answer replaces that message (a 👍 removes it).
 - Speed: each inbox message carries `now` (workers and running, blocked or recent tasks) so the coordinator can answer status questions without more calls, and `inbox_wait` lets a coordinator session stay open and get new messages within about a second (the wake-up hook holds off while it listens).
-- Anything else goes to the coordinator inbox. Your message gets a 🔜 reaction at once (queued); it turns into 👀 when the coordinator picks it up. If the coordinator hasn't checked in for 10 min, the bot says so in words. Without the Add Reactions permission the bot answers "Got it (#id)" instead.
+- Anything else goes to the coordinator inbox. Your message gets a 🔜 reaction at once (queued); it turns into 👀 when the coordinator picks it up. If the coordinator is silent, nothing is posted: the hub logs each silence longer than 2 min (`journalctl -u deckhand-hub | grep coordinator_gap`) and each message that waited over 10 min (`inbox_waiting_long`). Without the Add Reactions permission the bot answers "Got it (#id)" instead.
 
 **Control panel** (`@bot control`)
 
@@ -137,7 +137,7 @@ One message with buttons, re-rendered in place (⬅️ Back returns). It works w
 Cancel and updates ask for confirmation. Clicks from anyone else get an ephemeral refusal.
 
 The bot also posts alerts by itself:
-- a worker offline for more than 10 minutes, and when it is back;
+- a worker offline for more than 30 minutes (`"alerts": {"offline_after_min": 30}` in the hub's discord config), in one message that is edited when it is back; a laptop's "😴 was asleep" notice only when it slept through a task;
 - low disk on the hub or on a worker;
 - a new hub version, checked every 6 h.
 

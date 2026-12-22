@@ -304,8 +304,21 @@ class BotUnit(unittest.TestCase):
         self.assertIn("queued for the coordinator", out["__fallback"])
         self.assertIsNone(self.bot.handle_message(self.msg("hi", author="stranger")))
         self.state.store.x("UPDATE inbox SET created_at=?", (time.time() - 700,))
+        n = len(self.rest.sent)
         self.assertEqual(self.bot.nudge_check(), 1)
         self.assertEqual(self.bot.nudge_check(), 0)
+        self.assertEqual(len(self.rest.sent), n, "long waits go to the log, not to Discord")
+
+    def test_coordinator_gap_logged(self):
+        m = HubMcp(self.state, self.bot)
+        self.state.store.meta_set("coordinator_last_poll", str(time.time() - 1900))
+        n = len(self.rest.sent)
+        m.call("inbox_peek", {}, ALL)
+        gaps = json.loads(self.state.store.meta_get("coordinator_gaps"))
+        self.assertGreaterEqual(gaps[-1]["gap_s"], 1900)
+        m.call("inbox_peek", {}, ALL)
+        self.assertEqual(len(json.loads(self.state.store.meta_get("coordinator_gaps"))), 1, "a 5 s poll is no gap")
+        self.assertEqual(len(self.rest.sent), n)
 
     def test_conversation_context(self):
         m = HubMcp(self.state, self.bot)
@@ -1267,9 +1280,12 @@ class ControlUnit(unittest.TestCase):
         self.state.store.upsert_worker("mac-b", online=0, caps=CAPS, last_seen=time.time() - 3600)
         self.assertEqual(len(aw.tick()), 1)
         self.assertEqual(aw.tick(), [])  # once per offline period
+        self.assertIn("offline since", self.rest.sent[-1][1]["content"])
         self.state.store.upsert_worker("mac-b", online=1, last_seen=time.time())
-        self.assertIn("back online", aw.tick()[0])
-        self.assertIn("dh:home", self.ids({"components": self.rest.sent[-1][1]["components"]}))
+        self.assertEqual(aw.tick(), ["online mac-b"])
+        self.assertIn("back online", self.rest.edits[-1][2]["content"])  # the offline message, edited
+        self.assertEqual(self.rest.edits[-1][1], str(self.rest.n))
+        self.assertIn("dh:home", self.ids({"components": self.rest.edits[-1][2]["components"]}))
 
     def test_progress_message_has_buttons(self):
         online(self.state, "mac-b")
@@ -1379,4 +1395,32 @@ class WatchUnit(unittest.TestCase):
         st.listeners.append(lambda ev, t, extra: seen.append(extra) if ev == "worker.alert" else None)
         st.handle_event("mac-b", {"type": "worker.alert", "seq": 1, "key": "sleep", "level": "info", "message": "😴 slept"})
         self.assertEqual(seen[0]["alert"]["key"], "sleep")
+        # a laptop sleeping is only news when it slept through a task
+        n = len(posted)
+        self.assertFalse(aw.worker_alert("mac-b", {"key": "sleep", "message": "😴 asleep for 15 min"}))
+        st.submit("agent.run", {"repo": "demo", "prompt": "x", "agent": "agy"}, Principal("t"), "mac-b")
+        self.assertTrue(aw.worker_alert("mac-b", {"key": "sleep", "message": "😴 asleep for 16 min"}))
+        self.assertEqual(len(posted), n + 1)
+
+    def test_offline_once_then_edited(self):
+        from hub.control import AlertWatch
+        st = HubState(cfg_for(self.tmp), Store(":memory:"), SECRET)
+        online(st, "mac-b")
+        posted, edits = [], []
+        aw = AlertWatch(st, lambda text, comps: posted.append(text) or {"id": "M1"},
+                        edit=lambda mid, text, comps: edits.append((mid, text)), off=["update", "disk"])
+        last = time.time() - 20 * 60
+        st.store.x("UPDATE workers SET online=0, last_seen=? WHERE worker_id='mac-b'", (last,))
+        aw.tick()
+        self.assertEqual(posted, [], "a 20-minute nap (DarkWake cycle) says nothing")
+        st.store.x("UPDATE workers SET last_seen=? WHERE worker_id='mac-b'", (time.time() - 40 * 60,))
+        aw.tick()
+        aw.tick()
+        self.assertEqual(len(posted), 1)
+        self.assertIn("offline since", posted[0])
+        st.store.x("UPDATE workers SET online=1, last_seen=? WHERE worker_id='mac-b'", (time.time(),))
+        aw.tick()
+        self.assertEqual(len(posted), 1, "back online edits the same message")
+        self.assertEqual(edits[0][0], "M1")
+        self.assertIn("was offline for 40 min", edits[0][1])
 

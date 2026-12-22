@@ -216,7 +216,11 @@ class DiscordHubBot(Notifier):
         self.restart = lambda: os.kill(os.getpid(), signal.SIGTERM)  # the service manager starts us again
         self.panel = ControlPanel(hub, rest, hub.cfg.discord_principal, lambda: self.restart())
         acfg = (hub.cfg.discord or {}).get("alerts", True)
-        self.alerts = (AlertWatch(hub, self._post_alert, off=(acfg.get("off") if isinstance(acfg, dict) else None))
+        adict = acfg if isinstance(acfg, dict) else {}
+        self.alerts = (AlertWatch(hub, self._post_alert, off=adict.get("off"),
+                                  offline_after_s=int(float(adict.get("offline_after_min", 30)) * 60),
+                                  edit=lambda mid, text, comps: self.rest.edit_raw_payload(
+                                      self.channel_id, mid, {"content": text[:1990], "components": comps or []}))
                        if acfg else None)
         hub.listeners.append(self._on_hub_event)
 
@@ -393,8 +397,6 @@ class DiscordHubBot(Notifier):
         note = ""
         if not last:
             note = "No coordinator has connected yet."
-        elif time.time() - last > self.nudge_after_s:
-            note = f"The coordinator last checked {_ago(last)} ago; it may be asleep. Your message stays in the inbox."
         # 🔜 on your message = queued for the coordinator; it turns into 👀 when the coordinator picks it up.
         return {"__react": QUEUED, "__note": note, "__fallback": f"📨 Got it (#{iid}), queued for the coordinator. {note}".strip()}
 
@@ -596,7 +598,7 @@ class DiscordHubBot(Notifier):
                 self.post(text, ch, small)
 
     def nudge_check(self) -> int:
-        """Tell the user when a message has waited too long for the coordinator. Returns nudges sent."""
+        """Log messages that have waited too long for the coordinator (once each). Returns how many."""
         last = float(self.hub.store.meta_get("coordinator_last_poll", "0") or 0)
         now = time.time()
         if last and now - last < self.nudge_after_s:
@@ -605,12 +607,9 @@ class DiscordHubBot(Notifier):
         for r in self.hub.store.inbox_waiting():
             if r["nudged_at"] or r["source"] != "discord" or now - r["created_at"] < self.nudge_after_s:
                 continue
-            who = "No coordinator has connected yet" if not last else f"The coordinator hasn't checked in for {_ago(last)}"
-            self.rest.send_raw_payload(r["channel_id"] or self.channel_id, {
-                "content": f"⏳ {who}; message #{r['id']} is still waiting. Direct commands (`run`, `status`) work meanwhile.",
-                "message_reference": {"message_id": r["message_id"], "fail_if_not_exists": False},
-                "allowed_mentions": {"parse": []},
-            }, timeout_s=30.0)
+            # Logged, not posted: the 🔜 on the message already says it waits.
+            print(json.dumps({"event": "inbox_waiting_long", "inbox_id": r["id"], "waited_s": round(now - r["created_at"]),
+                              "coordinator_silent_s": round(now - last) if last else None}), file=sys.stderr, flush=True)
             self.hub.store.x("UPDATE inbox SET nudged_at=? WHERE id=?", (now, r["id"]))
             n += 1
         return n
