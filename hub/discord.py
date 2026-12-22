@@ -101,6 +101,42 @@ def parse_command(text: str) -> dict[str, Any]:
     return {"cmd": "inbox", "text": t}
 
 
+_TABLE_SEP = re.compile(r"^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$")
+
+
+def _cells(line: str) -> list[str]:
+    s = line.strip()
+    s = s[1:] if s.startswith("|") else s
+    s = s[:-1] if s.endswith("|") else s
+    return [re.sub(r"\*\*|__|`", "", c).strip() for c in s.split("|")]
+
+
+def discord_tables(text: str) -> str:
+    """Discord shows Markdown tables as raw pipes: turn each one into an aligned block in a code fence."""
+    lines, out, i, fence = text.split("\n"), [], 0, False
+    while i < len(lines):
+        ln = lines[i]
+        if ln.strip().startswith("```"):
+            fence = not fence
+        if (not fence and "|" in ln and i + 1 < len(lines) and _TABLE_SEP.match(lines[i + 1].strip())
+                and len(_cells(ln)) >= 2):
+            rows = [_cells(ln)]
+            j = i + 2
+            while j < len(lines) and lines[j].strip().startswith("|") or (j < len(lines) and lines[j].count("|") >= len(rows[0]) - 1 > 0 and lines[j].strip()):
+                rows.append(_cells(lines[j]))
+                j += 1
+            width = max(len(r) for r in rows)
+            rows = [r + [""] * (width - len(r)) for r in rows]
+            w = [max(len(r[k]) for r in rows) for k in range(width)]
+            fmt = lambda r: "  ".join(c.ljust(w[k]) for k, c in enumerate(r)).rstrip()  # noqa: E731
+            out += ["```", fmt(rows[0]), "  ".join("-" * x for x in w), *[fmt(r) for r in rows[1:]], "```"]
+            i = j
+            continue
+        out.append(ln)
+        i += 1
+    return "\n".join(out)
+
+
 def _chunks(text: str, n: int = 1900) -> list[str]:
     out, cur = [], ""
     for line in text.split("\n"):
@@ -266,7 +302,7 @@ class DiscordHubBot(Notifier):
         ch = (inbox or {}).get("channel_id") or self.channel_id
         ref = (inbox or {}).get("message_id")
         sent = []
-        parts = _chunks(text)
+        parts = _chunks(discord_tables(text))
         small = [f for f in files if os.path.isfile(f) and os.path.getsize(f) <= MAX_ATTACH][:10]
         w = self._take_working(inbox)
         if w:  # the answer replaces the "working on it" message

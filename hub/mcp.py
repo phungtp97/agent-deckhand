@@ -385,8 +385,13 @@ class HubMcp:
             if bad and type(self.notifier) is not Notifier:
                 raise ValueError(f"show: unknown card {bad} (task:<id> and worker:<id> must exist); allowed: "
                                  "task:<task_id>, worker:<worker_id>, workers, tasks, blocked, run, control")
+            # the bot already posted Approve/Deny for these: a second card would be a duplicate
+            dropped = [x for x in show if x.startswith("task:") and hub.pending_permission(x[5:])]
+            show = [x for x in show if x not in dropped]
             summary = _check_summary(a.get("summary"))
             out = self.notifier.reply(inbox, str(a["text"]), files, show)
+            if dropped:
+                out = {**out, "cards_dropped": dropped, "why": "waiting for my approval: the bot already shows its buttons"}
             if summary is not None:
                 st.context_set((inbox or {}).get("channel_id") or "", summary, p.name)
             st.add_event(None, None, "reply", {"inbox_id": a.get("inbox_id"), "text": str(a["text"])[:4000], "by": p.name})

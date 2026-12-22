@@ -287,6 +287,28 @@ class BotUnit(unittest.TestCase):
             self.assertTrue(m.call("reply", {"text": "x", "show": bad}, ALL).get("isError"), bad)
         self.assertEqual(len(self.rest.sent), n)  # nothing posted for a refused reply
 
+    def test_no_card_for_a_task_waiting_for_approval(self):
+        online(self.state, "w1")
+        t = self.state.submit("agent.run", {"repo": "demo", "prompt": "x"}, ALL)
+        self.state.store.meta_set(f"perm:{t['task_id']}", json.dumps({"request_id": 1, "title": "Run flutter test?"}))
+        r = HubMcp(self.state, self.bot).call("reply", {"text": "t waits for you", "show": [f"task:{t['task_id']}", "workers"]}, ALL)
+        self.assertFalse(r.get("isError"), r)
+        self.assertIn("cards_dropped", r["content"][0]["text"])
+        cids = [c["custom_id"] for _, p, _ in self.rest.sent for row in p.get("components", []) for c in row.get("components", [])
+                if c.get("custom_id")]
+        self.assertFalse(any(t["task_id"] in c for c in cids), cids)  # its Approve/Deny message is the only one
+        self.assertTrue(any(":w:w1" in c for c in cids), cids)
+
+    def test_markdown_tables_become_aligned_text(self):
+        from hub.discord import discord_tables
+        md = "Tasks:\n| id | repo |\n|---|:---:|\n| **t-1** | todo-app |\n| `t-22` | sb |\nDone."
+        self.assertEqual(discord_tables(md), "Tasks:\n```\nid    repo\n----  --------\nt-1   todo-app\nt-22  sb\n```\nDone.")
+        kept = "```\n| a | b |\n|---|---|\n```\nx | y"  # already in a code block, or no separator row
+        self.assertEqual(discord_tables(kept), kept)
+        online(self.state, "w1")
+        HubMcp(self.state, self.bot).call("reply", {"text": md}, ALL)
+        self.assertIn("```\nid    repo", self.rest.sent[-1][1]["content"])
+
     def test_parse(self):
         self.assertEqual(parse_command("run demo codex 2h build the app"),
                          {"cmd": "run", "repo": "demo", "agent": "codex", "timeout_s": 7200, "prompt": "build the app"})

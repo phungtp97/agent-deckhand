@@ -217,6 +217,51 @@ Everything is in `~/.local/share/deckhand-hub/hub.sqlite3`. A restart loses noth
 
 Any MCP client can coordinate. Swapping Muse for another coordinator only means giving it a token.
 
+### Self-hosted coordinator (example: Hermes Agent)
+
+A CLI agent can run on the hub VM itself and coordinate through the loopback `/mcp`
+(`127.0.0.1:8702`, the port Funnel uses): the token never leaves the VM and needs no Funnel.
+[Hermes Agent](https://hermesagent.com/docs) is one such client; which model it uses is up to you.
+Check each command against the Hermes docs for your version.
+
+1. **Token.** On the setup page (🤖 Coordinators) create a token, e.g. `hermes`, for your personal
+   repos only. Never give it work repos if its model provider isn't approved for them.
+2. **Install** as the hub user, without the browser it doesn't need:
+   `curl -fsSL https://hermesagent.com/install.sh | bash -s -- --skip-browser --no-gateway-service`
+3. **Model.** `hermes model` (or `model:` in `~/.hermes/config.yaml`). Keys go in `~/.hermes/.env`
+   (`hermes config set <PROVIDER>_API_KEY ...`), never in this repo or Discord.
+4. **Hub tools.** In `~/.hermes/config.yaml`, with `HUB_TOKEN=dhk_...` in `~/.hermes/.env`:
+   ```yaml
+   mcp_servers:
+     deckhand:
+       url: "http://127.0.0.1:8702/mcp"
+       headers:
+         Authorization: "Bearer ${HUB_TOKEN}"
+   agent:
+     max_turns: 30
+   ```
+   Turn off the agent's own terminal and file tools (`--toolsets`, see `hermes tools`): it
+   coordinates through the hub's tools, the work runs on workers.
+5. **Instructions.** Hermes reads `AGENTS.md` from its working directory:
+   `mkdir -p ~/coordinator && cp docs/coordinator-prompt.md ~/coordinator/AGENTS.md`
+   (or paste the prompt from the setup page, which has your names filled in).
+6. **Wake on messages, not on a timer.** `scripts/coordinator-wake.sh` peeks the inbox every 5 s
+   without a model and starts the agent only when something waits:
+   ```ini
+   # ~/.config/systemd/user/deckhand-coordinator.service
+   [Service]
+   WorkingDirectory=%h/coordinator
+   EnvironmentFile=%h/.hermes/.env
+   Environment=HUB_MCP_URL=http://127.0.0.1:8702/mcp
+   ExecStart=%h/agent-deckhand/agent-deckhand/scripts/coordinator-wake.sh %h/.local/bin/hermes -z "Handle the deckhand hub inbox: inbox_next until it is empty, answer each message, then stop."
+   Restart=always
+   [Install]
+   WantedBy=default.target
+   ```
+   `systemctl --user daemon-reload && systemctl --user enable --now deckhand-coordinator`,
+   and `sudo loginctl enable-linger $USER` so it keeps running after you log out.
+   Logs: `journalctl --user -u deckhand-coordinator -f`.
+
 ## Mode B (on-demand hub): reserved
 
 Mode B is not built. The design keeps it possible: state is in SQLite, workers reconnect
