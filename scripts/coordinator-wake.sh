@@ -6,7 +6,8 @@
 #   HUB_MCP_URL=http://127.0.0.1:8702/mcp HUB_TOKEN=dhk_... \
 #     scripts/coordinator-wake.sh hermes -z "Handle the deckhand hub inbox."
 #
-# Env: WAKE_EVERY_S (default 5) seconds between peeks.
+# Env: WAKE_EVERY_S (default 5) seconds between peeks; BRIEF_FILE (e.g. AGENTS.md in the agent's
+# working directory) gets the hub's current coordinator instructions before each run.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 py=$(command -v python3)

@@ -209,6 +209,7 @@ class Hub:
                         "token_repos": lambda b: hub.setup.set_token_repos(b),
                         "instructions": lambda b: hub.setup.instructions(str(b.get("name") or "")),
                         "token_remove": lambda b: hub.setup.remove_token(str(b.get("name") or "")),
+                        "brief": lambda b: hub.setup.brief(b),
                         "funnel": lambda b: hub.setup.funnel(),
                         "discord_invite": lambda b: hub.setup.discord_invite(),
                         "update": lambda b: hub.setup.update(bool(b.get("check"))),

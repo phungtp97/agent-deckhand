@@ -19,6 +19,7 @@ import secrets
 import subprocess
 from typing import Any, Callable
 
+from hub import brief
 from hub.config import HubConfig, repo_matches
 
 LINK_TTL_S = 600
@@ -27,7 +28,6 @@ JOIN_TTL_S = 900
 COOKIE = "dh_setup"
 CSRF_HEADER = "X-Deckhand"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PROMPT_MD = os.path.join(ROOT, "docs", "coordinator-prompt.md")
 POLL_SCRIPT = os.path.join(ROOT, "scripts", "coordinator-poll.py")
 _WID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
@@ -221,7 +221,7 @@ class Setup:
         out: dict[str, str] = {}
         self._save(lambda c: out.update(token=c.add_token(name, repos)))
         return {"name": name, "token": out["token"], "repos": repos, "mcp_url": self.mcp_url(),
-                "prompt": coordinator_prompt(), "hook": f"HUB_MCP_URL={self.mcp_url()} python3 coordinator-poll.py",
+                "prompt": brief.current(self.store)["text"], "hook": f"HUB_MCP_URL={self.mcp_url()} python3 coordinator-poll.py",
                 "steps": coordinator_steps(self.mcp_url(), poll_script_url())}
 
     def set_token_repos(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -239,16 +239,29 @@ class Setup:
         return {"name": name, "repos": repos}
 
     def instructions(self, name: str) -> dict[str, Any]:
-        """What to send an existing coordinator so it uses the hub's current prompt (no new token)."""
-        prompt = coordinator_prompt()
-        url = prompt_url()
-        update = ("Replace your saved deckhand hub instructions with the version below. Download it, read it fully, and save it as "
-                  "your standing instructions for this project (the part after the first line that is only \"---\"):\n" + url +
-                  "\nThen list the hub's tools again and tell me in two lines what changed for you.") if url else (
-                  "Replace your saved deckhand hub instructions with these, and save them as your standing instructions for this project:\n\n"
-                  + prompt)
-        return {"name": name, "version": self.hub.state.version, "update_message": update, "prompt": prompt,
-                "steps": [x for x in coordinator_steps(self.mcp_url(), poll_script_url()) if x["title"] != "Connect to the hub"]}
+        """What to send an existing coordinator so it reads its instructions from the hub (no new token)."""
+        b = brief.current(self.store)
+        update = ("Replace your saved deckhand hub instructions with this one standing instruction:\n\n" + brief.BOOTSTRAP +
+                  "\n\nThen call coordinator_brief now and tell me in two lines what changed for you.")
+        return {"name": name, "version": self.hub.state.version, "brief_version": b["version"], "update_message": update,
+                "prompt": b["text"], "steps": [x for x in coordinator_steps(self.mcp_url(), poll_script_url()) if x["title"] != "Connect to the hub"]}
+
+    # ---- coordinator instructions (brief) ---------------------------------------------------
+    def brief(self, body: dict[str, Any]) -> dict[str, Any]:
+        """get (default) / save {additions?, replace?} / restore {index}: what every coordinator reads from the hub."""
+        op = str(body.get("op") or "get")
+        try:
+            if op == "save":
+                brief.save(self.store, body.get("additions"), body.get("replace"))
+            elif op == "restore":
+                brief.restore(self.store, int(body.get("index", -1)))
+            elif op != "get":
+                raise SetupError(f"unknown op '{op}'")
+        except brief.BriefError as e:
+            raise SetupError(str(e)) from None
+        return {**brief.current(self.store),
+                "history": [{"version": x.get("version"), "until": x.get("until"), "additions_chars": len(x.get("additions") or ""),
+                             "replaced": bool(x.get("replace"))} for x in brief.history(self.store)]}
 
     def remove_token(self, name: str) -> dict[str, Any]:
         self._save(lambda c: setattr(c, "tokens", [t for t in c.tokens if t.get("name") != name]))
@@ -349,10 +362,6 @@ def _raw_github(path: str) -> str:
     return f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}/{sha_}/{path}" if m and sha_ else ""
 
 
-def prompt_url() -> str:
-    return _raw_github("docs/coordinator-prompt.md")
-
-
 def poll_script_url() -> str:
     return _raw_github("scripts/coordinator-poll.py")
 
@@ -382,8 +391,8 @@ def coordinator_steps(mcp_url: str, script_url: str) -> list[dict[str, str]]:
          "text": f"Add a remote MCP server:\n- URL: {mcp_url}\n- Auth: header \"Authorization: Bearer <token>\". Ask me for the token through Secure Entry "
                  f"and store it in the vault for host {host} only. Never show it in chat.\nThen call the tools \"workers\" and \"inbox_peek\" and show me the results."},
         {"title": "Give it its instructions", "note": "After this you can close this page: the token is in its vault.",
-         "text": "From now on, follow these instructions whenever you work with the deckhand hub. Save them as your standing instructions for this project:\n\n"
-                 + coordinator_prompt()},
+         "text": "From now on, follow this whenever you work with the deckhand hub. Save it as your standing instruction for this project:\n\n"
+                 + brief.BOOTSTRAP + "\n\nThen call coordinator_brief once and tell me in two lines what it asks of you."},
         {"title": "Remember the conversation (optional)",
          "note": "Each wake-up may be a fresh session. With this it keeps a short summary per channel on the hub and reads it back with every message.",
          "text": SUMMARY_MESSAGE},
@@ -394,15 +403,6 @@ def coordinator_steps(mcp_url: str, script_url: str) -> list[dict[str, str]]:
         {"title": "Try it", "discord": "1", "note": "Your message gets 🔜 at once, then 👀 when the coordinator picks it up; its reply comes under your message, usually within a minute.",
          "text": "@bot which workers are online?"},
     ]
-
-
-def coordinator_prompt() -> str:
-    try:
-        with open(PROMPT_MD, encoding="utf-8") as f:
-            text = f.read()
-    except OSError:
-        return ""
-    return text.split("\n---\n", 1)[-1].strip()
 
 
 def poll_script() -> bytes:

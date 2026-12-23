@@ -82,7 +82,8 @@ that lets `tag:hub` reach `tag:worker`, the hub cannot open connections to the M
       - the old MCP server entry for the single Mac (`deckhand serve`) and its token in the vault.
    2. **Stop the old server on the Mac** that ran `./deckhand serve` (and whatever exposed it: Funnel path, tunnel, launchd job). Workers only need `deckhand connect` now.
    3. **Add the hub.** In Muse, add the MCP server `https://<vm>.<tailnet>.ts.net/mcp`, store the token from the setup page (step 5) in the vault for that host, and approve the host once ("Always allow").
-   4. **Paste** [coordinator-prompt.md](coordinator-prompt.md) as Muse's instructions for this project.
+   4. **Instructions.** Send the setup page's *Give it its instructions* message: Muse saves one standing
+      instruction to read its instructions from the hub (`coordinator_brief`) at the start of each session.
    5. **Wake-up hook.** Give Muse [scripts/coordinator-poll.py](../scripts/coordinator-poll.py) and a hook that runs it every 5 s with `HUB_MCP_URL=https://<vm>.<tailnet>.ts.net/mcp` (no `HUB_TOKEN`: the vault adds the header). Exit 0 starts a session whose first step is `inbox_next`; exit 2 means the hub is down.
    6. **Check.** In Discord, mention the bot with a plain sentence (not `run`), e.g. `@bot which workers are online?`. The bot reacts 🔜 at once, it turns into 👀 when Muse picks it up, and Muse replies under it, within about a minute when warm.
 
@@ -207,6 +208,7 @@ Everything is in `~/.local/share/deckhand-hub/hub.sqlite3`. A restart loses noth
 
 | Tool | Purpose |
 |---|---|
+| `coordinator_brief` | The coordinator's instructions: the repo's [coordinator-prompt.md](coordinator-prompt.md) plus your additions from the setup page (📝), kept in the hub's database. Inbox messages carry `brief_version` |
 | `inbox_peek` / `inbox_next` / `reply` | Wake-up probe; take the next message; answer it (in Discord, with a task's screenshots/videos attached) |
 | `run` | Coding agent on a repo, on a worker that has it (same as `@bot run`) |
 | `delegate` + every worker tool (`repo_read`, `android_*`, `flutter_mcp_call`, …) | Run on a worker; optional `worker_id`; waits up to 30 s, then returns a `task_id` |
@@ -242,9 +244,10 @@ Check each command against the Hermes docs for your version.
    ```
    Turn off the agent's own terminal and file tools (`--toolsets`, see `hermes tools`): it
    coordinates through the hub's tools, the work runs on workers.
-5. **Instructions.** Hermes reads `AGENTS.md` from its working directory:
-   `mkdir -p ~/coordinator && cp docs/coordinator-prompt.md ~/coordinator/AGENTS.md`
-   (or paste the prompt from the setup page, which has your names filled in).
+5. **Instructions.** They live on the hub: the repo default plus your additions (📝 *Coordinator instructions* on the setup page).
+   Hermes reads `AGENTS.md` from its working directory, and the wake script below rewrites it
+   from the hub before each run (`BRIEF_FILE`), so an edit on the page reaches the next message:
+   `mkdir -p ~/coordinator`.
 6. **Wake on messages, not on a timer.** `scripts/coordinator-wake.sh` peeks the inbox every 5 s
    without a model and starts the agent only when something waits:
    ```ini
@@ -253,6 +256,7 @@ Check each command against the Hermes docs for your version.
    WorkingDirectory=%h/coordinator
    EnvironmentFile=%h/.hermes/.env
    Environment=HUB_MCP_URL=http://127.0.0.1:8702/mcp
+   Environment=BRIEF_FILE=%h/coordinator/AGENTS.md
    ExecStart=%h/agent-deckhand/agent-deckhand/scripts/coordinator-wake.sh %h/.local/bin/hermes -z "Handle the deckhand hub inbox: inbox_next until it is empty, answer each message, then stop."
    Restart=always
    [Install]

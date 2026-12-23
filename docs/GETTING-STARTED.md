@@ -117,7 +117,7 @@ A coordinator reads your plain-language messages (`@bot build X on whichever Mac
    2. **Give it its instructions.** After this you can close the page.
    3. **Wake it up when there is work** (a hook that checks the hub every 5 seconds).
    4. **Try it:** `@bot which workers are online?`. The bot reacts 🔜 at once (queued); it turns into 👀 when the coordinator picks it up, and the reply comes under your message.
-3. Other MCP clients (Claude Code, Cursor, a local agent): use the URL and token as a bearer header, and the instructions as their system prompt.
+3. Other MCP clients (Claude Code, Cursor, a local agent): use the URL and token as a bearer header, and as system prompt the one-line *Give it its instructions* message (it reads the rest from the hub with `coordinator_brief`). Add your own rules on the setup page (📝 *Coordinator instructions*).
 
 Later: **✏️ Repos** changes what it may reach and keeps the token. **Revoke** cuts it off at once.
 

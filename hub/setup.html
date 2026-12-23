@@ -116,6 +116,29 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
   </section>
 
   <section>
+    <h2>📝 Coordinator instructions</h2>
+    <p class="meta" style="margin:0 0 8px">Every coordinator reads these from the hub (<code>coordinator_brief</code>): the repo's default, then your additions. A change reaches it with its next message. Kept in the hub's database, never in the repo.</p>
+    <div class="meta" id="brief-line">Loading…</div>
+    <label for="brief-add">Your additions (appended after the default; they win when the two disagree)</label>
+    <textarea id="brief-add" spellcheck="false" style="min-height:160px" placeholder="- Answer in Vietnamese.&#10;- Repo X builds on macmini."></textarea>
+    <div class="row" style="margin-top:8px">
+      <button class="primary" id="brief-save">Save additions</button>
+      <span class="meta" id="brief-count"></span>
+    </div>
+    <div class="err" id="brief-err"></div>
+    <details style="margin-top:10px"><summary>What the coordinator gets (default + additions)</summary><pre id="brief-full" style="max-height:420px;overflow:auto"></pre></details>
+    <details style="margin-top:10px"><summary>Replace the default (advanced)</summary>
+      <p class="meta">Only when the default doesn't fit at all. A replaced default no longer gets the repo's updates.</p>
+      <textarea id="brief-rep" spellcheck="false" style="min-height:300px"></textarea>
+      <div class="row" style="margin-top:8px">
+        <button id="brief-rep-save">Save replacement</button>
+        <button class="danger" id="brief-rep-clear">Use the repo default again</button>
+      </div>
+    </details>
+    <details style="margin-top:10px"><summary>Earlier versions</summary><div id="brief-hist"></div></details>
+  </section>
+
+  <section>
     <h2>🩺 Hub</h2>
     <div id="hubinfo" class="meta"></div>
     <div class="row" style="margin-top:10px">
@@ -384,6 +407,38 @@ $("update-btn").addEventListener("click", () => {
       r.restarting ? el("p", { class: "meta" }, "Restarting… reload this page in a few seconds.") : "");
   });
 });
+
+// Coordinator instructions (brief): the repo default + additions saved on the hub
+let briefAdd = "";
+function showBrief(b) {
+  briefAdd = b.additions;
+  $("brief-add").value = b.additions;
+  $("brief-rep").value = b.replace || b.default;
+  $("brief-full").textContent = b.text;
+  const when = b.saved_at ? ` · saved ${ago(b.saved_at)}` : "";
+  $("brief-line").textContent = `Version ${b.version} · ${b.replace ? "default replaced" : "repo default"}${b.additions ? " + your additions" : ""}${when}`;
+  $("brief-rep-clear").disabled = !b.replace;
+  briefCount();
+  $("brief-hist").replaceChildren(...(b.history.length ? b.history.map((h, i) => el("div", { class: "item" },
+    el("span", { class: "meta" }, `${h.version} · ${h.replaced ? "replaced default" : "repo default"}${h.additions_chars ? ` + ${h.additions_chars} chars of additions` : ""} · used until ${ago(h.until)}`),
+    el("button", { onclick: () => briefCall({ op: "restore", index: i }, `Go back to version ${h.version}?`) }, "Restore")))
+    : [el("p", { class: "meta" }, "No earlier version yet.")]));
+}
+function briefCount() {
+  const t = $("brief-add").value;
+  $("brief-count").textContent = `${t.length} chars${t.trim() !== briefAdd ? " · not saved" : ""}`;
+}
+async function briefCall(body, ask) {
+  if (ask && !confirm(ask)) return;
+  $("brief-err").textContent = "";
+  try { showBrief(await api("/api/setup/brief", body)); } catch (e) { $("brief-err").textContent = e.message; }
+}
+$("brief-add").addEventListener("input", briefCount);
+$("brief-save").addEventListener("click", () => briefCall({ op: "save", additions: $("brief-add").value }));
+$("brief-rep-save").addEventListener("click", () => briefCall({ op: "save", replace: $("brief-rep").value }, "Replace the repo's default instructions? It will no longer get the repo's updates."));
+$("brief-rep-clear").addEventListener("click", () => briefCall({ op: "save", replace: "" }, "Use the repo's default again? Your additions stay."));
+window.addEventListener("beforeunload", (e) => { if ($("brief-add").value.trim() !== briefAdd) e.preventDefault(); });
+briefCall({ op: "get" });
 
 if (location.search.includes("t=")) history.replaceState(null, "", "/setup");  // the one-time code is spent: drop it from the address bar
 load().catch((e) => { $("hubline").textContent = e.message; });

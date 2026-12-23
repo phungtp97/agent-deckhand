@@ -20,6 +20,7 @@ import time
 import uuid
 from typing import Any, Callable
 
+from hub import brief
 from hub.config import Principal
 from hub.core import HubState, NoWorker, PolicyError, public_task
 from hub.store import TERMINAL
@@ -28,7 +29,7 @@ from worker.tools import MCP_TOOLS as WORKER_TOOLS
 SECRET_RE = re.compile(r"dh[ksj]_[A-Za-z0-9_-]{16,}|[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|-----BEGIN [A-Z ]*PRIVATE KEY")
 GAP_LOG_S = 120.0
 WAIT_DEFAULT_S, WAIT_MAX_S, WAIT_TICK_S, LISTEN_GRACE_S = 35.0, 40.0, 0.5, 60.0
-QUIET_TOOLS = {"inbox_peek", "inbox_wait", "inbox_next", "reply", "acknowledge", "progress", "initialize"}
+QUIET_TOOLS = {"inbox_peek", "inbox_wait", "inbox_next", "reply", "acknowledge", "progress", "initialize", "coordinator_brief"}
 TOOL_ICONS = {"run": "▶️", "task_status": "🔎", "task_wait": "⏳", "task_log": "📜", "workers": "🖥️", "worker_status": "🖥️",
               "cancel": "⏹️", "retry": "🔁", "push": "⬆️"}
 
@@ -64,6 +65,12 @@ HUB_TOOLS: list[dict[str, Any]] = [
         "Call it in a loop to stay ready: a message reaches you within about a second, with no new session to start. "
         "While you are in it (and for a minute after), the wake-up hook does not start another session.",
         "inputSchema": {"type": "object", "properties": {"wait_s": {"type": "number", "minimum": 1, "maximum": 40, "default": 35}}},
+    },
+    {
+        "name": "coordinator_brief",
+        "description": "Your standing instructions as coordinator, kept on the hub (edited on its setup page). Call it at the start "
+        "of a session, and again when an inbox message's brief_version differs from the version you follow.",
+        "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "inbox_peek",
@@ -299,8 +306,7 @@ class HubMcp:
                         "protocolVersion": ver,
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "deckhand-hub", "version": "0.1.0"},
-                        "instructions": "Coordinator contract: poll inbox_next, answer with reply, start work with run, "
-                        "watch blocked_list and task_log. If workers() shows nobody online, say the machines are off.",
+                        "instructions": brief.BOOTSTRAP,
                     },
                 },
                 {"Mcp-Session-Id": uuid.uuid4().hex},
@@ -350,6 +356,9 @@ class HubMcp:
 
     def _call(self, name: str, a: dict[str, Any], p: Principal) -> Any:
         hub, st = self.hub, self.hub.store
+        if name == "coordinator_brief":
+            b = brief.current(st)
+            return {"version": b["version"], "instructions": b["text"]}
         if name == "inbox_next":
             return self._next(p)
         if name == "inbox_wait":
@@ -515,6 +524,7 @@ class HubMcp:
             "recent": st.recent_turns(row.get("channel_id") or "", row["id"]),
             "replying_to": replying_to,
             "now": self._snapshot(p),
+            "brief_version": brief.current(st)["version"],
         }
 
     def _snapshot(self, p: Principal) -> dict[str, Any]:

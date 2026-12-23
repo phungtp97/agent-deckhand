@@ -174,6 +174,36 @@ class HubUnit(unittest.TestCase):
         lat = st.latency_summary()
         self.assertEqual(lat["coordinator_pickup_s"]["n"], 1)  # only the first claim counts
 
+    def test_coordinator_brief_edited_on_the_hub(self):
+        from hub import brief
+        st, m = self.state.store, HubMcp(self.state)
+        get = lambda: json.loads(m.call("coordinator_brief", {}, ALL)["content"][0]["text"])  # noqa: E731
+        default = get()
+        self.assertEqual(default["instructions"], brief.default_text())
+        self.assertIn("inbox_next", default["instructions"])
+        init = m.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, ALL)[1]
+        self.assertIn("coordinator_brief", init["result"]["instructions"])
+        st.inbox_add("discord", "hi")
+        self.assertEqual(json.loads(m.call("inbox_next", {}, ALL)["content"][0]["text"])["brief_version"], default["version"])
+        # additions go after the default, which keeps following the repo
+        b = brief.save(st, additions="  - Answer in Vietnamese.\r\n  ")
+        self.assertTrue(b["text"].startswith(brief.default_text()))
+        self.assertTrue(b["text"].endswith(brief.ADDITIONS_HEADING + "\n\n- Answer in Vietnamese."))
+        self.assertEqual(get()["version"], b["version"])
+        st.inbox_add("discord", "again")
+        self.assertEqual(json.loads(m.call("inbox_next", {}, ALL)["content"][0]["text"])["brief_version"], b["version"])
+        # a full replacement keeps the additions; clearing it goes back to the default
+        r = brief.save(st, replace="Be brief.")
+        self.assertEqual(r["text"], "Be brief.\n\n" + brief.ADDITIONS_HEADING + "\n\n- Answer in Vietnamese.")
+        self.assertEqual(brief.save(st, replace=brief.default_text())["replace"], "")  # saving the default stores nothing
+        self.assertEqual(brief.save(st, additions="")["version"], default["version"])
+        self.assertFalse(brief.current(st)["custom"])
+        self.assertEqual(brief.restore(st, 0)["additions"], "- Answer in Vietnamese.")  # undo
+        with self.assertRaises(brief.BriefError):
+            brief.restore(st, 99)
+        with self.assertRaises(brief.BriefError):
+            brief.save(st, additions="x" * (brief.MAX_CHARS + 1))
+
     def test_mcp_contract(self):
         online(self.state, "w1")
         m = HubMcp(self.state)
@@ -944,8 +974,23 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.to_thread(rpc, self.token), 200)  # existing tokens kept
         st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/instructions", {"name": "coord"}, cookie)
         ins = json.loads(raw)
-        self.assertIn("deckhand hub instructions", ins["update_message"])
+        self.assertIn("coordinator_brief", ins["update_message"])
         self.assertIn("inbox_next", ins["prompt"])
+        # the instructions are edited on this page and kept in the hub
+        st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/brief", {}, cookie)
+        b0 = json.loads(raw)
+        self.assertFalse(b0["custom"])
+        self.assertEqual(b0["text"], b0["default"])
+        st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/brief", {"op": "save", "additions": "Reply in one line."}, cookie)
+        b1 = json.loads(raw)
+        self.assertEqual((st, b1["additions"], b1["history"][0]["version"]), (200, "Reply in one line.", b0["version"]))
+        self.assertIn("Reply in one line.", b1["text"])
+        st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/brief", {"op": "restore", "index": 0}, cookie)
+        self.assertEqual(json.loads(raw)["version"], b0["version"])
+        st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/brief", {"op": "restore", "index": 9}, cookie)
+        self.assertEqual(st, 400)
+        st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/brief", {"op": "save", "additions": "x"}, None)
+        self.assertEqual(st, 401)  # needs the setup session
         self.assertNotIn("dhk_", raw.decode())  # no token on this screen
         # changing its repos keeps the token; creating it again is refused
         st, _, raw = await asyncio.to_thread(call, "POST", "/api/setup/token", {"name": "coord", "repos": ["demo2"]}, cookie)
