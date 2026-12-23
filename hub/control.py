@@ -430,8 +430,18 @@ class ControlPanel:
             text += f"\n\n{note}"
         return view(text, rows(
             button("Check update", "hcheck", "🔍"), button("Update hub", "hupd", "⬆️", PRIMARY),
-            button("Clean artifacts", "hclean", "🧹"), button("Refresh", "hub", "🔄"), back(),
+            button("Clean artifacts", "hclean", "🧹"), button("Setup link", "hsetup", "🛠️"),
+            button("Refresh", "hub", "🔄"), back(),
         ))
+
+    def setup_link(self) -> dict[str, Any]:
+        """A one-use setup page link, shown only to the person who clicked (ephemeral). The page is served
+        on the tailnet only, so the link is useless outside it; the coordinator has no way to make one."""
+        from hub.setup import LINK_TTL_S, make_setup_link
+
+        link = make_setup_link(self.hub.store, self.hub.cfg)
+        return {"content": f"🛠️ Hub setup: <{link['url']}>\nOne use, valid {LINK_TTL_S // 60} min, opens only on the tailnet. "
+                           "Only you can see this message.", "flags": EPHEMERAL, "allowed_mentions": {"parse": []}}
 
     def install(self) -> dict[str, Any]:
         from hub import selfupdate
@@ -524,6 +534,8 @@ class ControlPanel:
             self.hub.set_drained(arg, action == "wdrain")
             note = "⏸️ Paused: no new tasks go to this worker; running ones continue." if action == "wdrain" else "▶️ Resumed: it takes new tasks again."
             return self._update(iid, itok, self.worker(arg, note))
+        if action == "hsetup":
+            return self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, self.setup_link())
         if action == "tlog":
             log = self.hub.task_log(arg, tail=25)["log_tail"]
             body = "\n".join(log)[-1800:] or "(no log lines yet)"

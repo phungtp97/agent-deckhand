@@ -21,7 +21,7 @@ import threading
 import time
 from typing import Any
 
-from hub.control import AlertWatch, ControlPanel, task_components
+from hub.control import PRIMARY, AlertWatch, ControlPanel, button, rows, task_components, view
 from hub.core import HubState, NoWorker, PolicyError
 from hub.mcp import Notifier
 from hub.scheduler import digest, digest_text
@@ -61,6 +61,7 @@ HELP = (
     "`run <repo> [agy|codex|claude] [auto|edits|ask] [30m|2h] <prompt>`: start a coding agent now (default limit 30m)\n"
     "`status [task]` · `cancel <task>` · `workers` · `blocked` · `digest`\n"
     "`update check` · `update`: pull the hub's new code and restart\n"
+    "`setup`: a one-use link to the hub's setup page (tailnet only), shown only to you\n"
     "Anything else goes to the coordinator, who answers here."
 )
 
@@ -96,6 +97,8 @@ def parse_command(text: str) -> dict[str, Any]:
         return out
     if h in ("control", "panel", "menu"):
         return {"cmd": "control", "arg": ""}
+    if h == "setup":
+        return {"cmd": "setup", "arg": ""}
     if h in ("status", "cancel", "workers", "blocked", "digest", "help", "update"):
         return {"cmd": h, "arg": rest.strip()}
     return {"cmd": "inbox", "text": t}
@@ -380,6 +383,9 @@ class DiscordHubBot(Notifier):
             return HELP
         if cmd == "control":
             return self.panel.home()
+        if cmd == "setup":  # the link itself only goes out as an ephemeral answer to the button
+            return view("🛠️ Hub setup: press the button for a one-use link that only you can see.",
+                        rows(button("Setup link", "hsetup", "🛠️", PRIMARY)))
         if cmd == "error":
             return f"⚠️ {c['error']}"
         if cmd == "run":

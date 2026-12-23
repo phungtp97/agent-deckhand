@@ -8,6 +8,7 @@ No Discord, Muse, Flutter or real coding agent needed.
 import asyncio
 import hashlib
 import json
+import re
 import threading
 import os
 import secrets
@@ -1163,6 +1164,23 @@ class ControlUnit(unittest.TestCase):
         for cid in ("w:mac-b", "wand:mac-b", "tasks", "blocked", "hub", "install", "home"):
             self.assertEqual(self.click(cid)[0], 7, cid)
         self.assertNotIn(SECRET, self.click("install")[1]["content"])
+
+    def test_setup_link_only_for_allowed_users_and_only_to_them(self):
+        msg = self.bot.handle_message({"id": "M1", "channel_id": "C1", "guild_id": "G", "content": "<@BOT> setup",
+                                       "author": {"id": "U1"}, "mentions": [{"id": "BOT"}]})
+        self.assertIn("dh:hsetup", self.ids(msg))
+        self.assertNotIn("dhs_", json.dumps(msg))  # the public message carries no link
+        self.assertIn("dh:hsetup", self.ids(self.click("hub")[1]))
+        rtype, data = self.click("hsetup", user="stranger")
+        self.assertEqual((rtype, data["flags"]), (4, 64))
+        self.assertNotIn("dhs_", data["content"])
+        rtype, data = self.click("hsetup")
+        self.assertEqual((rtype, data["flags"]), (4, 64))  # ephemeral: only the clicker sees it
+        code = re.search(r"\?t=(dhs_[A-Za-z0-9_-]+)", data["content"]).group(1)
+        from hub.setup import Setup
+        s = Setup(self.state)
+        self.assertIsNotNone(s.open_session(code))
+        self.assertIsNone(s.open_session(code))  # one use
 
     def test_drain_resume_and_task_actions(self):
         online(self.state, "mac-b")
