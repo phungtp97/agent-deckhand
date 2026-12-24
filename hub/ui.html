@@ -4,6 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>deckhand hub</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#1f1d1a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%231f1d1a'/%3E%3Ctext x='50' y='68' font-size='56' text-anchor='middle'%3E⚓%3C/text%3E%3C/svg%3E">
 <style>
 :root{--bg:#f4f1ea;--card:#fffdf8;--ink:#1f1d1a;--muted:#6b665d;--line:#e2dccf;--ok:#3f8f4f;--warn:#b7791f;--bad:#c0392b;--chip:#efe9dc}
 @media (prefers-color-scheme:dark){:root{--bg:#171614;--card:#201f1c;--ink:#eeeae2;--muted:#a19b90;--line:#34312c;--ok:#6cc27c;--warn:#e0a84a;--bad:#e46b5d;--chip:#2a2824}}
@@ -44,6 +48,9 @@ a{color:inherit}
   <div class="wrap"><table><thead><tr><th>task</th><th>what</th><th>worker</th><th>status</th><th>progress</th></tr></thead><tbody id="tasks"></tbody></table></div>
   <h2>Task log</h2>
   <div id="log" class="muted">Click a task.</div>
+  <h2>Audit</h2>
+  <p class="sub">Who started, approved, pushed and answered what (newest first).</p>
+  <div class="wrap"><table><thead><tr><th>when</th><th>who</th><th>what</th></tr></thead><tbody id="audit"></tbody></table></div>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -66,6 +73,13 @@ async function refresh() {
     <td class="muted">${esc((t.progress && t.progress.message) || "")}</td></tr>`).join("");
   if (selected) showLog(selected, false);
 }
+async function audit() {
+  try {
+    const a = await (await fetch("/api/audit?limit=100")).json();
+    $("audit").innerHTML = a.map((e) => `<tr><td class="muted">${new Date(e.at * 1000).toLocaleString()}</td><td>${esc(e.who)}</td>
+      <td>${e.task_id ? `<a href="#" data-t="${esc(e.task_id)}">${esc(e.task_id)}</a> ` : ""}${esc(e.what)}</td></tr>`).join("");
+  } catch {}
+}
 async function showLog(tid, scroll = true) {
   selected = tid;
   const r = await (await fetch(`/api/task/${encodeURIComponent(tid)}`)).json();
@@ -81,7 +95,9 @@ document.addEventListener("click", (e) => {
   if (a) { e.preventDefault(); showLog(a.dataset.t); }
 });
 refresh();
+audit();
 setInterval(refresh, 3000);
+setInterval(audit, 30000);
 </script>
 </body>
 </html>

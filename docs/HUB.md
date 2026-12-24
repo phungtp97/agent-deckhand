@@ -100,7 +100,12 @@ xfarm profile: run `scripts/hub-install.sh xfarm`. Everything stays on 127.0.0.1
 - If REPORT.md starts with `Status: blocked` (or not done / failed / incomplete), the task is flagged ⚠️ with that reason even when the agent exited cleanly.
 - Agent mode: `auto` (default) uses each CLI's own auto-approval, so the agent can run commands it judges safe (`flutter create`, tests, builds): `agy --mode auto`, `claude --permission-mode auto`, `codex exec --full-auto` with network on in its workspace sandbox. `edits` only lets it change files. Put `DECKHAND_AGENT_MODE=edits` in a worker's environment to cap every run there (e.g. a machine that also holds work code). A run where the agent says a tool was refused for lack of permission counts as failed, not succeeded.
 - Reports: the agent is asked to write `.deckhand/out/REPORT.md` and to put deliverables (screenshots, APK, logs) in `.deckhand/out/`. That folder is emptied at the start of each run and kept out of git (`.git/info/exclude`). When the task ends, the worker uploads up to 10 files (100 MiB each) to the hub, and the bot posts **📝 Report** with the report text (or the last output lines when there is none) and the files attached; files over 10 MiB are linked on the hub instead. Workers never hold the Discord token.
-- 📤 **Push** (on a finished agent task, after a confirmation) pushes the task branch to the worker repo's `origin` with the worker's own git credentials: never `--force`, never a protected branch, no password prompt. The reply links to "open a PR/MR" on GitHub or GitLab.
+- 📤 **Push** (on a finished agent task, after a confirmation) pushes the task branch to the worker repo's `origin` with the worker's own git credentials: never `--force`, never a protected branch, no password prompt. The reply links to "open a PR/MR" on GitHub or GitLab. **Push + draft PR** also opens a draft pull request with the GitHub CLI (`gh`, signed in on that worker), titled from the prompt with the report as its body.
+- **A thread per task.** Each agent run gets a thread on its progress message; the report (with `changes.diff`, everything the agent changed, new files included) lands there and is pinned in it. **Reply in the thread to carry on**: while the task runs, your reply becomes its next step; once it's done, a new task starts on the same branch with the same agent, told what came before. Files you attach go to the agent. A pinned **📌 Running** message in the channel lists what runs now, with links to the threads. Turn them off with `"threads": false` / `"pinboard": false` in the `discord` block.
+- Task buttons: 🔁 **Re-run**, 🔀 **Other agent** (the same prompt with another agent), 💬 **Ask** (a question about the task goes to the coordinator with the task attached). Finished tasks show how long they took (and the cost when the agent reports it).
+- **Presets**: `preset save <name> <repo> [agent] [mode] [30m] <prompt>`, then `p <name> [more details]`; `preset` lists them, `preset rm <name>` deletes one.
+- **Slash commands**: `/run` (repo autocomplete, agent, mode, minutes, `review_with`), `/status` (task autocomplete), `/control`, `/preset`, `/schedule` (a recurring prompt for the coordinator), `/setup`, `/dashboard`. They are registered when the bot connects.
+- **Attachments**: images, logs, PDFs and voice notes sent to the bot are kept on the hub; the coordinator looks at them with `attachment_get` and can hand them to an agent (`run(attachments=[…])`, they land in `.deckhand/in/<task>/`). Voice notes are transcribed when the hub has whisper.cpp (`whisper-cli`, `ffmpeg`, a ggml model at `DECKHAND_WHISPER_MODEL`).
 - `status [task]`, `cancel <task>`, `workers`, `blocked`, `digest`.
 - `update check` lists new commits for the hub's branch. `update` fast-forwards, checks that the new code imports (and rolls back if it doesn't), then restarts the service; the bot says when it is back. Over SSH: `./deckhand hub update` then `sudo systemctl restart deckhand-hub`.
 - Workers follow the hub: a worker that connects on the hub's branch but another commit gets an update task (once per hub version) and restarts itself. Turn it off with `"auto_update_workers": false` in the hub config.
@@ -132,7 +137,9 @@ One message with buttons, re-rendered in place (⬅️ Back returns). It works w
   - 🧹 **Cleanup**: close finished tmux sessions, delete old logs and artifacts.
 - 📋 **Tasks**: 🧹 **Clear failed** hides failed and cancelled tasks from the lists, after a confirmation. Their history stays for digests.
 - 📋 **Tasks** / ⚠️ **Blocked**: open a task, then 📜 **Log** (only you see it), 🛑 **Cancel**, 🔁 **Re-run** or ✅ **Unblock**. Task progress messages carry the same buttons.
-- 🏠 **Hub**: version, uptime, coordinator, disk, artifacts and latency, plus 🔍 **Check update**, ⬆️ **Update hub** and 🧹 **Clean artifacts**.
+- 🏠 **Hub**: version, uptime, coordinator (last check-in and its spend), disk, artifacts and latency, plus 🔍 **Check update**, ⬆️ **Update hub**, 🧹 **Clean artifacts**, 🛠️ **Setup link** and 📊 **Dashboard**.
+- 🖥️ **Workers** → 🧩 **What can run where**: agents, Android, Flutter, tmux and repos per worker. An offline worker shows ⏰ **Wake** when another online worker shares its network (Wake-on-LAN, sent by that worker; a Mac needs "Wake for network access").
+- 📱 **Android**: 📸 **Screenshot**, 📋 **Devices** (model, state, wireless), ☀️ **Wake screens**, 🔌 **Reconnect Wi-Fi**. Workers also keep wireless-debugging links busy and reconnect a phone that dropped (`DECKHAND_NO_ADB_KEEPALIVE=1` turns it off).
 - 📦 **Add worker**: the install commands with this hub's name filled in. The secret is never posted.
 
 Cancel and updates ask for confirmation. Clicks from anyone else get an ephemeral refusal.
@@ -140,7 +147,15 @@ Cancel and updates ask for confirmation. Clicks from anyone else get an ephemera
 The bot also posts alerts by itself:
 - a worker offline for more than 30 minutes (`"alerts": {"offline_after_min": 30}` in the hub's discord config), in one message that is edited when it is back; a laptop's "😴 was asleep" notice only when it slept through a task;
 - low disk on the hub or on a worker;
-- a new hub version, checked every 6 h.
+- a new hub version, checked every 6 h;
+- the coordinator silent for 10 min while a message waits for it (one message, edited when it's back); while it is silent, the 🔜 answer to a new message says direct commands still work;
+- the coordinator's spend at 80 % and 100 % of its cap, and credits under $1 (when it reports them, see `coordinator_report`).
+
+Less noise:
+- one status message per worker: its alerts within 6 h are added to that message instead of posted one by one; each has 🔕 **Mute 24 h** for its kind;
+- one message per Android device, edited in place; a link that drops for less than 5 minutes is only counted ("dropped 5× in 2 h");
+- quiet hours: `"alerts": {"quiet": "23:00-07:00"}` (hub timezone) holds alerts and posts them as one "🌙 During quiet hours" message after; approval questions still come, without the ping;
+- `"log_channel_id": "<channel>"` in the `discord` block sends alerts to their own channel.
 
 Workers report what only they can see:
 - 📱 an Android device connected or disconnected, or waiting for "Allow USB debugging";
@@ -157,7 +172,7 @@ The same alert is not repeated within 10 minutes.
 Turn every alert off with `"alerts": false` in the `discord` section of `hub.json`.
 
 Turn off some kinds only with `"alerts": {"off": ["battery", "sleep"]}`. The kinds are:
-- from the hub: `offline`, `disk`, `update`;
+- from the hub: `offline`, `disk`, `update`, `budget`, `coordinator`;
 - from workers: `android`, `adb_unauth`, `battery`, `sleep`, `thermal`, `crash`, `agent_auth`, `version`, `agents`.
 
 **A running agent**
@@ -202,7 +217,11 @@ A schedule runs with the repo scope of the token that created it.
 
 **State**
 
-Everything is in `~/.local/share/deckhand-hub/hub.sqlite3`. A restart loses nothing: workers resume their sessions and replay missed events. Artifacts are kept for 14 days.
+Everything is in `~/.local/share/deckhand-hub/hub.sqlite3`. A restart loses nothing: workers resume their sessions and replay missed events. Artifacts are kept for 14 days, and the oldest go first when they take more than `artifact_total_mb` (3000).
+
+`./deckhand hub export <file>` saves schedules, coordinator instructions, presets, conversation summaries and the brain; `./deckhand hub import <file>` loads them on a new hub. Tokens and secrets are not in it.
+
+**Dashboard** (`/ui`, tailnet only): workers, tasks, logs, what waits, and an audit list (who started, approved, pushed and answered what). It needs a sign-in: 📊 **Dashboard** in the panel (or `@bot ui`, `/dashboard`) gives you a one-use link that keeps that browser signed in for 30 days, so a coordinator's machine on the tailnet can't read it. On a phone, Add to Home Screen to use it like an app. `./deckhand hub status` on the hub still works (it reads a local token from the data folder).
 
 ## Coordinator contract (MCP)
 
@@ -216,6 +235,15 @@ Everything is in `~/.local/share/deckhand-hub/hub.sqlite3`. A restart loses noth
 | `blocked_list` / `task_unblock` | What needs attention; clear after handling |
 | `workers` | Who is online and what they can do. When nobody is online, say the machines are off |
 | `digest`, `schedule_add` / `schedule_list` / `schedule_remove` | Reports and recurring work |
+| `attachment_get` | A file sent with a message: images as images, text/PDF as text, voice notes transcribed when possible |
+| `run(then=[…], review_with=…)` | Chains: each step starts on the same branch when the one before succeeded; `review_with` adds a no-edit review by another agent |
+| `brain_read` / `brain_write` / `history_search` | Long-term notes on the hub (`repos/<repo>.md`, `decisions.md`, `notes/`; a local git repo, no remote) and search over past messages, replies and tasks |
+| `coordinator_report` | The coordinator's own spend (shown in the panel, alerts at 80 %/100 %) |
+| `progress` / `acknowledge` | A line in the live status message; close a message without words |
+
+A coordinator token may start at most 20 agent runs an hour (`"limits": {"runs_per_hour": 20}` in hub.json; people in Discord are not limited). Agent output it reads (`task_log`, results) is marked as data, not instructions.
+
+The setup page's 🤖 section has **Test the coordinator**: a message goes into the inbox and the page shows when it is taken and answered.
 
 Any MCP client can coordinate. Swapping Muse for another coordinator only means giving it a token.
 
@@ -257,11 +285,14 @@ Check each command against the Hermes docs for your version.
    EnvironmentFile=%h/.hermes/.env
    Environment=HUB_MCP_URL=http://127.0.0.1:8702/mcp
    Environment=BRIEF_FILE=%h/coordinator/AGENTS.md
-   ExecStart=%h/agent-deckhand/agent-deckhand/scripts/coordinator-wake.sh %h/.local/bin/hermes -z "Handle the deckhand hub inbox: inbox_next until it is empty, answer each message, then stop."
+   ExecStart=%h/agent-deckhand/scripts/coordinator-wake.sh %h/.local/bin/hermes -z "Handle the deckhand hub inbox: inbox_next until it is empty, answer each message, then stop."
    Restart=always
    [Install]
    WantedBy=default.target
    ```
+   To report its spend, add `Environment=BUDGET_CMD=%h/agent-deckhand/scripts/coordinator-budget.py`: it reads
+   the provider's own usage endpoint with the key already in `.env` (OpenRouter today; pipe JSON in for another)
+   and sends only the dollar amounts to the hub, at most every 10 minutes.
    `systemctl --user daemon-reload && systemctl --user enable --now deckhand-coordinator`,
    and `sudo loginctl enable-linger $USER` so it keeps running after you log out.
    Logs: `journalctl --user -u deckhand-coordinator -f`.

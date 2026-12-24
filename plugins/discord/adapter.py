@@ -485,6 +485,29 @@ class DiscordRestClient:
             e.close()
             raise RuntimeError(f"Discord HTTP {e.code}: {_safe(err_body[:500], self.extra_secrets)}") from None
 
+    def unpin_message(self, channel_id: str, message_id: str) -> dict:
+        url = f"{self.api_base}/channels/{channel_id}/pins/{message_id}"
+        req = urllib.request.Request(url, headers=self._auth_headers(), method="DELETE")
+        ctx = build_ssl_context() if url.startswith("https://") else None
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s, context=ctx) as resp:
+                return {"ok": True, "status": resp.status}
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace").strip()
+            e.close()
+            raise RuntimeError(f"Discord HTTP {e.code}: {_safe(err_body[:300], self.extra_secrets)}") from None
+
+    def start_thread(self, channel_id: str, message_id: str, name: str, archive_min: int = 1440) -> dict:
+        """A public thread on a message (the task's status message); returns the thread channel."""
+        return _http_json_request(
+            f"{self.api_base}/channels/{channel_id}/messages/{message_id}/threads",
+            "POST",
+            {"name": name[:100], "auto_archive_duration": archive_min},
+            headers=self._auth_headers(),
+            timeout_s=self.timeout_s,
+            extra_secrets=self.extra_secrets,
+        )
+
 
 IS_COMPONENTS_V2 = 1 << 15  # 32768
 

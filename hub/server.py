@@ -28,7 +28,7 @@ from hub.config import HubConfig, Principal, is_private_bind
 from hub.core import HubState, proof, public_task
 from hub.mcp import HubMcp, Notifier
 from hub.scheduler import Scheduler, digest
-from hub.setup import COOKIE, CSRF_HEADER, SESSION_TTL_S, Setup, SetupError, poll_script
+from hub.setup import COOKIE, CSRF_HEADER, SESSION_TTL_S, UI_COOKIE, UI_SESSION_TTL_S, Setup, SetupError, poll_script
 from hub.store import Store
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
@@ -41,6 +41,42 @@ SETUP_LOCKED = (
     "<h1>🔒 Hub setup</h1><p>{msg}</p><p>On the hub, run:</p><pre>./deckhand hub setup-link</pre>"
     "<p>and open the link it prints (one use, valid 10 minutes).</p>"
 )
+
+UI_LOCKED = (
+    "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<title>deckhand</title><body style='font:16px system-ui;max-width:560px;margin:40px auto;padding:0 16px'>"
+    "<h1>🔒 deckhand dashboard</h1><p>{msg}</p><p>In Discord, press 🎛️ <b>control</b> → 🏠 <b>Hub</b> → 📊 <b>Dashboard</b> "
+    "(or send <code>@bot ui</code>) and open the link it shows you. It works once and keeps this device signed in for 30 days.</p>"
+)
+
+PWA_MANIFEST = {
+    "name": "deckhand hub", "short_name": "deckhand", "start_url": "/ui", "display": "standalone",
+    "background_color": "#171614", "theme_color": "#1f1d1a",
+    "icons": [{"src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' "
+               "height='100' rx='20' fill='%231f1d1a'/%3E%3Ctext x='50' y='68' font-size='56' text-anchor='middle'%3E⚓%3C/text%3E%3C/svg%3E",
+               "sizes": "any", "type": "image/svg+xml"}],
+}
+
+
+def local_token(data_dir: str) -> str:
+    """A secret only processes on the hub machine can read (a 0600 file in the data dir): the CLI sends it
+    to read /api/state without a browser session."""
+    path = os.path.join(data_dir, ".cli-token")
+    try:
+        with open(path, encoding="utf-8") as f:
+            tok = f.read().strip()
+            if tok:
+                return tok
+    except OSError:
+        pass
+    import secrets as _secrets
+
+    tok = _secrets.token_urlsafe(32)
+    os.makedirs(data_dir, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(tok)
+    return tok
 
 
 class _Server(ThreadingHTTPServer):
@@ -210,6 +246,7 @@ class Hub:
                         "instructions": lambda b: hub.setup.instructions(str(b.get("name") or "")),
                         "token_remove": lambda b: hub.setup.remove_token(str(b.get("name") or "")),
                         "brief": lambda b: hub.setup.brief(b),
+                        "coordinator_test": lambda b: hub.setup.coordinator_test(b),
                         "funnel": lambda b: hub.setup.funnel(),
                         "discord_invite": lambda b: hub.setup.discord_invite(),
                         "update": lambda b: hub.setup.update(bool(b.get("check"))),
@@ -290,12 +327,30 @@ class Hub:
                     return self._json(404, {"error": "not found"})
                 u = urlparse(self.path)
                 if u.path in ("/", "/ui"):
-                    body = open(UI_HTML, "rb").read()
+                    extra = {}
+                    link = parse_qs(u.query).get("t", [""])[0]
+                    if link:
+                        sess = hub.setup.open_ui_session(link)
+                        if not sess:
+                            return self._html(403, UI_LOCKED.format(msg="This link was already used or has expired.").encode())
+                        extra["Set-Cookie"] = f"{UI_COOKIE}={sess}; Max-Age={UI_SESSION_TTL_S}; Path=/; HttpOnly; SameSite=Lax"
+                    elif not hub.setup.ui_ok(self.headers.get("Cookie", "")):
+                        return self._html(401, UI_LOCKED.format(msg="This device isn't signed in.").encode())
+                    with open(UI_HTML, "rb") as f:
+                        return self._html(200, f.read(), extra)
+                if u.path == "/manifest.webmanifest":
+                    raw = json.dumps(PWA_MANIFEST).encode()
                     self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Content-Type", "application/manifest+json")
+                    self.send_header("Content-Length", str(len(raw)))
                     self.end_headers()
-                    return self.wfile.write(body)
+                    return self.wfile.write(raw)
+                cli = hmac.compare_digest(self.headers.get("X-Deckhand-Local", ""), local_token(hub.cfg.data_dir))  # `deckhand hub status`
+                if u.path.startswith(("/api/latency", "/api/state", "/api/task/", "/api/audit")) and not cli and \
+                        not hub.setup.ui_ok(self.headers.get("Cookie", "")):
+                    return self._json(401, {"error": "sign in: open a dashboard link from Discord (@bot ui)"})
+                if u.path == "/api/audit":
+                    return self._json(200, hub.audit(int(parse_qs(u.query).get("limit", ["200"])[0])))
                 if u.path in ("/setup", "/setup/coordinator-poll.py"):
                     return self._setup_page(u)
                 if u.path == "/api/setup/state":
@@ -408,6 +463,28 @@ class Hub:
 
         return H
 
+    def audit(self, limit: int = 200) -> list[dict[str, Any]]:
+        """Who did what: tasks started (by whom, from where), approvals, pushes, coordinator replies, chain steps."""
+        st, limit = self.store, max(1, min(limit, 1000))
+        out: list[dict[str, Any]] = []
+        for t in st.q("SELECT task_id, kind, repo, principal, origin, params, created_at FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)):
+            o, p = t["origin"] or {}, t["params"] or {}
+            what = (f"started {p.get('agent', 'agy')} on {t['repo']}: {str(p.get('prompt') or '')[:120]}" if t["kind"] == "agent.run"
+                    else f"{t['kind']} {p.get('name') or p.get('action') or ''}".strip())
+            out.append({"at": t["created_at"], "who": f"{t['principal']} via {o.get('via', '?')}", "task_id": t["task_id"], "what": what})
+        labels = {"reply": "replied", "ack": "acknowledged", "task.permission_done": "approval", "chain": "next step started",
+                  "unblocked": "unblocked"}
+        for e in st.q(f"SELECT task_id, type, body, ts FROM events WHERE type IN ({','.join('?' * len(labels))}) "
+                      "ORDER BY id DESC LIMIT ?", (*labels, limit)):
+            b = e["body"] if isinstance(e["body"], dict) else {}
+            detail = {"reply": str(b.get("text") or "")[:120], "ack": str(b.get("emoji") or ""),
+                      "task.permission_done": str(b.get("outcome") or ""), "chain": str(b.get("next") or ""),
+                      "unblocked": str(b.get("note") or "")}.get(e["type"], "")
+            out.append({"at": e["ts"], "who": str(b.get("by") or ("coordinator" if e["type"] in ("reply", "ack") else "hub")),
+                        "task_id": e["task_id"] or "", "what": f"{labels[e['type']]}: {detail}".rstrip(": ")})
+        out.sort(key=lambda x: x["at"], reverse=True)
+        return out[:limit]
+
     def ui_state(self) -> dict[str, Any]:
         st = self.store
         last = float(st.meta_get("coordinator_last_poll", "0") or 0)
@@ -449,13 +526,30 @@ class Hub:
                 print(json.dumps({"event": "hub_background_error", "error": repr(e)}), flush=True)
 
     def cleanup_artifacts(self) -> int:
+        """Folders older than artifact_ttl_days go; then, while all of them take more than artifact_total_mb,
+        the oldest go first (the hub's disk is small)."""
         cutoff = time.time() - self.cfg.artifact_ttl_days * 86400
         removed = 0
+        dirs = []
         for d in os.listdir(self.art_dir):
             p = os.path.join(self.art_dir, d)
-            if os.path.isdir(p) and os.path.getmtime(p) < cutoff:
+            if not os.path.isdir(p):
+                continue
+            if os.path.getmtime(p) < cutoff:
                 shutil.rmtree(p, ignore_errors=True)
                 removed += 1
+            else:
+                size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(p) for f in fs
+                           if os.path.isfile(os.path.join(r, f)))
+                dirs.append((os.path.getmtime(p), size, p))
+        cap = int(self.cfg.artifact_total_mb or 0) * 2**20
+        total = sum(x[1] for x in dirs)
+        for _, size, p in sorted(dirs):
+            if not cap or total <= cap:
+                break
+            shutil.rmtree(p, ignore_errors=True)
+            total -= size
+            removed += 1
         return removed
 
     async def serve(self, ready: asyncio.Event | None = None, extra: list | None = None) -> None:

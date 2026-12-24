@@ -45,6 +45,7 @@ class WorkerWatch:
         self.hot_alerted = False
         self.last_wall = time.time()
         self.last_mono = time.monotonic()
+        self.wireless: dict[str, float] = {}  # wireless adb devices seen here → when they were last connected
 
     # ---- lifecycle -------------------------------------------------------------------------
     def started(self) -> list[dict[str, Any]]:
@@ -109,7 +110,37 @@ class WorkerWatch:
                 if st == "device" and devs.get(d) != "device":
                     out.append(alert("android", "info", f"📴 Android device disconnected: `{d}`", device=d, state="off"))
         self.prev_devices = devs
+        self._keep_wireless(info.get("adb"), devs)
         return out
+
+    WIRELESS_FORGET_S = 12 * 3600
+
+    def _keep_wireless(self, adb: str | None, devs: dict[str, str]) -> None:
+        """Wireless debugging drops when the phone's Wi-Fi naps. Every check: a no-op shell command keeps a live
+        link busy, and a device that went away is reconnected (ip:port directly, an mDNS name through
+        `adb mdns services`) for up to WIRELESS_FORGET_S. DECKHAND_NO_ADB_KEEPALIVE=1 turns it off."""
+        if not adb or os.environ.get("DECKHAND_NO_ADB_KEEPALIVE") == "1":
+            return
+        now = time.time()
+        for d, st in devs.items():
+            if is_wireless(d) and st == "device":
+                self.wireless[d] = now
+                _run([adb, "-s", d, "shell", "true"], 8)
+        gone = [d for d, seen in self.wireless.items() if devs.get(d) != "device" and now - seen < self.WIRELESS_FORGET_S]
+        self.wireless = {d: t for d, t in self.wireless.items() if now - t < self.WIRELESS_FORGET_S}
+        if not gone:
+            return
+        mdns = {}
+        if any("._adb-tls-connect._tcp" in d for d in gone):
+            for ln in (_run([adb, "mdns", "services"], 8) or "").splitlines():
+                toks = ln.split()
+                if len(toks) >= 3 and "_adb-tls-connect" in toks[1]:
+                    mdns[toks[0]] = toks[-1]
+        for d in gone:
+            name = d.split("._adb-tls-connect._tcp")[0]
+            target = d if re.fullmatch(r"[0-9.]+:\d+", d) else mdns.get(name) or mdns.get(d)
+            if target:
+                _run([adb, "connect", target], 10)
 
     def _battery(self) -> list[dict[str, Any]]:
         b = psutil.sensors_battery()
@@ -150,6 +181,17 @@ class WorkerWatch:
             self.hot_alerted = False
             return [alert("thermal", "info", "🧊 back to normal temperature")]
         return []
+
+
+def is_wireless(dev: str) -> bool:
+    return "._adb-tls-connect._tcp" in dev or bool(re.fullmatch(r"[0-9.]+:\d+", dev))
+
+
+def _run(cmd: list[str], timeout: float) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except Exception:
+        return ""
 
 
 def auth_problem(output: str) -> str:

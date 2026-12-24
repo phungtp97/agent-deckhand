@@ -62,7 +62,10 @@ HELP = (
     "`run <repo> [agy|codex|claude] [auto|edits|ask] [30m|2h] <prompt>`: start a coding agent now (default limit 30m)\n"
     "`status [task]` · `cancel <task>` · `workers` · `blocked` · `digest`\n"
     "`update check` · `update`: pull the hub's new code and restart\n"
-    "`setup`: a one-use link to the hub's setup page (tailnet only), shown only to you\n"
+    "`setup`: a one-use link to the hub's setup page (tailnet only), shown only to you · `ui`: the dashboard (installable)\n"
+    "`preset save <name> <repo> [agent] <prompt>` · `p <name> [more]` · `preset`: saved runs\n"
+    "Slash commands: `/run`, `/status`, `/control`, `/preset`, `/schedule`, `/setup`\n"
+    "A reply in a task's thread carries on with that task.\n"
     "Anything else goes to the coordinator, who answers here."
 )
 
@@ -96,10 +99,26 @@ def parse_command(text: str) -> dict[str, Any]:
             return {"cmd": "error", "error": "missing prompt"}
         out["prompt"] = body
         return out
+    if h == "preset":
+        sub, _, more = rest.strip().partition(" ")
+        if sub.lower() == "save":
+            name, _, spec = more.strip().partition(" ")
+            run = parse_command("run " + spec)
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name) or run["cmd"] != "run":
+                return {"cmd": "error", "error": "usage: preset save <name> <repo> [agent] [mode] [30m] <prompt>"}
+            return {"cmd": "preset_save", "name": name.lower(), "run": {k: v for k, v in run.items() if k != "cmd"}}
+        if sub.lower() in ("rm", "remove", "delete"):
+            return {"cmd": "preset_rm", "name": more.strip().lower()}
+        return {"cmd": "preset_list"}
+    if h in ("p", "go"):
+        name, _, extra = rest.strip().partition(" ")
+        return {"cmd": "preset_run", "name": name.lower(), "extra": extra.strip()}
     if h in ("control", "panel", "menu"):
         return {"cmd": "control", "arg": ""}
     if h == "setup":
         return {"cmd": "setup", "arg": ""}
+    if h in ("ui", "dashboard"):
+        return {"cmd": "ui", "arg": ""}
     if h in ("status", "cancel", "workers", "blocked", "digest", "help", "update"):
         return {"cmd": h, "arg": rest.strip()}
     return {"cmd": "inbox", "text": t}
@@ -202,6 +221,12 @@ def progress_line(t: dict[str, Any], live: list[str] | None = None) -> str:
     if t.get("blocked_reason"):
         s += f"\n⚠️ {t['blocked_reason'][:300]}"
     res = t.get("result") or {}
+    if not active and t.get("finished_at"):
+        took = float(t["finished_at"]) - float(t.get("created_at") or t["finished_at"])
+        s += f" · ⏱️ {int(took // 60)}m{int(took % 60):02d}s"
+        cost = res.get("cost_usd") if isinstance(res, dict) else None
+        if cost is not None:
+            s += f" · 💸 ${float(cost):.2f}"
     if t["status"] in ("succeeded", "failed") and isinstance(res, dict):
         if res.get("diff_stat"):
             s += f"\n```\n{str(res['diff_stat'])[-600:]}\n```"
@@ -267,12 +292,18 @@ class DiscordHubBot(Notifier):
         self.panel = ControlPanel(hub, rest, hub.cfg.discord_principal, lambda: self.restart())
         acfg = (hub.cfg.discord or {}).get("alerts", True)
         adict = acfg if isinstance(acfg, dict) else {}
+        # alerts (workers, devices, budget, coordinator) may go to their own channel, so chat stays readable
+        self.alert_channel = str((hub.cfg.discord or {}).get("log_channel_id") or self.channel_id)
         self.alerts = (AlertWatch(hub, self._post_alert, off=adict.get("off"),
                                   offline_after_s=int(float(adict.get("offline_after_min", 30)) * 60),
                                   edit=lambda mid, text, comps: self.rest.edit_raw_payload(
-                                      self.channel_id, mid, {"content": text[:1990], "components": comps or []}))
+                                      self.alert_channel, mid, {"content": text[:1990], "components": comps or []}),
+                                  quiet=str(adict.get("quiet") or ""))
                        if acfg else None)
         hub.listeners.append(self._on_hub_event)
+        from hub.slash import Slash
+
+        self.slash = Slash(self)
 
     # ---- Notifier ----------------------------------------------------------------------------
     def showable(self, spec: str) -> bool:
@@ -316,6 +347,8 @@ class DiscordHubBot(Notifier):
         ch = (inbox or {}).get("channel_id") or self.channel_id
         ref = (inbox or {}).get("message_id")
         sent = []
+        if (inbox or {}).get("source") == "setup":
+            text = f"🧪 Setup page test · {text}"
         parts = _chunks(discord_tables(text))
         small = [f for f in files if os.path.isfile(f) and os.path.getsize(f) <= MAX_ATTACH][:10]
         w = self._take_working(inbox)
@@ -344,7 +377,7 @@ class DiscordHubBot(Notifier):
         return {"posted": True, "message_ids": sent}
 
     def _post_alert(self, text: str, components: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        return self.rest.send_raw_payload(self.channel_id, {"content": text[:1990], "components": components or [],
+        return self.rest.send_raw_payload(self.alert_channel, {"content": text[:1990], "components": components or [],
                                                             "allowed_mentions": {"parse": []}}, timeout_s=30.0)
 
     def post(self, text: str, channel_id: str | None = None, files: list[str] | None = None) -> dict[str, Any]:
@@ -359,7 +392,13 @@ class DiscordHubBot(Notifier):
         if str(a.get("id")) not in self.allowed:
             return False
         dm = not msg.get("guild_id")
-        return dm or self.mentioned(msg) or self.channel_chat(msg)
+        return dm or self.mentioned(msg) or self.channel_chat(msg) or bool(self.thread_task(msg))
+
+    def thread_task(self, msg: dict[str, Any]) -> str:
+        """The task whose thread this message is in (the latest task when the thread holds follow-ups), else ''."""
+        if not msg.get("guild_id"):
+            return ""
+        return self.hub.store.meta_get(f"thread:{msg.get('channel_id')}", "") or ""
 
     def mentioned(self, msg: dict[str, Any]) -> bool:
         return any(str(m.get("id")) == self.me for m in msg.get("mentions") or [])
@@ -384,11 +423,16 @@ class DiscordHubBot(Notifier):
         names = [str(a.get("filename") or "") for a in msg.get("attachments") or []]
         if names:
             text = (text + "\n" if text else "") + "[attached: " + ", ".join(n for n in names if n) + "]"
+        if msg.get("guild_id") and msg.get("guild_id") != self.hub.store.meta_get("guild_id", ""):
+            self.hub.store.meta_set("guild_id", str(msg["guild_id"]))
+        p = self.hub.cfg.discord_principal()
+        ttid = self.thread_task(msg)
+        if ttid and not self.mentioned(msg):  # a reply in a task's thread carries on with that task
+            return self._follow_up(ttid, self.strip_mention(msg.get("content", "")), msg, p)
         if msg.get("guild_id") and not self.mentioned(msg):
             c = {"cmd": "inbox", "text": text}  # channel chat: commands need an @mention, so nothing runs by accident
         else:
             c = parse_command(text)
-        p = self.hub.cfg.discord_principal()
         cmd = c["cmd"]
         if cmd == "help":
             return HELP
@@ -397,8 +441,28 @@ class DiscordHubBot(Notifier):
         if cmd == "setup":  # the link itself only goes out as an ephemeral answer to the button
             return view("🛠️ Hub setup: press the button for a one-use link that only you can see.",
                         rows(button("Setup link", "hsetup", "🛠️", PRIMARY)))
+        if cmd == "ui":
+            return view("📊 Dashboard: press the button for a one-use link that only you can see.",
+                        rows(button("Dashboard", "hui", "📊", PRIMARY)))
         if cmd == "error":
             return f"⚠️ {c['error']}"
+        if cmd == "preset_save":
+            self.hub.store.meta_set(f"preset:{c['name']}", json.dumps(c["run"]))
+            r = c["run"]
+            return f"💾 Preset **{c['name']}**: {r.get('agent')} on `{r['repo']}` · {r['prompt'][:200]}\nStart it with `p {c['name']} [more details]`."
+        if cmd == "preset_rm":
+            n = self.hub.store.x("DELETE FROM meta WHERE key=?", (f"preset:{c['name']}",))
+            return f"🗑️ Removed **{c['name']}**." if n else f"no preset **{c['name']}**"
+        if cmd == "preset_list":
+            ps = self.presets()
+            return ("💾 **Presets**\n" + "\n".join(f"• **{n}**: {r.get('agent')} on `{r['repo']}` · {r['prompt'][:120]}" for n, r in ps.items())
+                    if ps else "No presets yet: `preset save <name> <repo> [agent] <prompt>`")
+        if cmd == "preset_run":
+            r = self.presets().get(c["name"])
+            if not r:
+                return f"no preset **{c['name']}** (`preset` lists them)"
+            c = {**r, "cmd": "run", "prompt": r["prompt"] + (f"\n\n{c['extra']}" if c["extra"] else "")}
+            cmd = "run"
         if cmd == "run":
             if not c["prompt"]:
                 return "⚠️ missing prompt"
@@ -454,8 +518,41 @@ class DiscordHubBot(Notifier):
         note = ""
         if not last:
             note = "No coordinator has connected yet."
+        elif time.time() - last > 600:
+            note = (f"🧭 The coordinator hasn't checked in for {_ago(last)}, so this may wait. Direct commands still work: "
+                    "`run <repo> <prompt>`, `status`, `control`.")
         # 🔜 on your message = queued for the coordinator; it turns into 👀 when the coordinator picks it up.
         return {"__react": QUEUED, "__note": note, "__fallback": f"📨 Got it (#{iid}), queued for the coordinator. {note}".strip()}
+
+    def presets(self) -> dict[str, dict[str, Any]]:
+        out = {}
+        for r in self.hub.store.q("SELECT key, value FROM meta WHERE key LIKE 'preset:%' ORDER BY key"):
+            try:
+                out[r["key"][7:]] = json.loads(r["value"])
+            except ValueError:
+                pass
+        return out
+
+    def _follow_up(self, tid: str, text: str, msg: dict[str, Any], p) -> str | None:
+        ch, mid = str(msg.get("channel_id")), str(msg.get("id"))
+        inputs = []
+        if msg.get("attachments"):
+            files = save_discord(os.path.join(self.hub.cfg.data_dir, "artifacts"), mid, msg["attachments"])
+            inputs = [{"path": f"artifacts/{f['id']}", "name": f["name"]} for f in files if not f.get("error")]
+        if not text.strip() and not inputs:
+            return None
+        if not text.strip():
+            text = "Look at the attached files and carry on."
+        try:
+            r = self.hub.follow_up(tid, text, p, {"via": "discord", "channel_id": ch, "message_id": mid, "thread_id": ch},
+                                   inputs or None)
+        except (PolicyError, PermissionError, KeyError, ValueError) as e:
+            return f"⛔ {e}"
+        except NoWorker as e:
+            return f"🔌 {e}"
+        if r.get("queued"):
+            return f"📝 `{tid}` is still running: this becomes its next step, on the same branch, when it finishes."
+        return None  # the new task's progress message appears in this thread
 
     def acknowledge(self, row: dict[str, Any], emoji: str) -> None:
         """The coordinator read a message that needs no answer: 👀/🔜 → its emoji, no words."""
@@ -487,6 +584,10 @@ class DiscordHubBot(Notifier):
             return
 
         def swap():
+            try:  # the live status message shows up at once, before the first tool call
+                self.working(row, "👀 reading the message" + (" and its attachments" if row.get("attachments") else ""))
+            except Exception as e:
+                print(json.dumps({"event": "working_line_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
             try:
                 self.rest.react(ch, mid, SEEN)
                 self.rest.react(ch, mid, QUEUED, add=False)
@@ -560,7 +661,8 @@ class DiscordHubBot(Notifier):
                 req = self.hub.pending_permission(t["task_id"])
                 if not req or req.get("request_id") != rid or self.hub.store.meta_get(key):
                     return
-                mention = " ".join(f"<@{u}>" for u in sorted(self.allowed))
+                quiet = bool(self.alerts and self.alerts.in_quiet())  # still asked, but without a ping at night
+                mention = "" if quiet else " ".join(f"<@{u}>" for u in sorted(self.allowed))
                 r = self.rest.send_raw_payload(ch, permission_view(t, req, mention), timeout_s=30.0)
                 self.hub.store.meta_set(key, f"{ch}:{r.get('id', '')}")
                 return
@@ -611,10 +713,11 @@ class DiscordHubBot(Notifier):
         if not t:
             return
         o = t.get("origin") or {}
-        ch = o.get("channel_id") or self.channel_id
+        ch = o.get("thread_id") or o.get("channel_id") or self.channel_id
         terminal = t["status"] in ("succeeded", "failed", "cancelled")
         if event == "task.blocked":
-            self.post(f"⚠️ Task `{tid}` ({t['repo'] or t['kind']}) needs attention: {t['blocked_reason']}", ch)
+            self.post(f"⚠️ Task `{tid}` ({t['repo'] or t['kind']}) needs attention: {t['blocked_reason']}",
+                      o.get("channel_id") if o.get("channel_id") != o.get("thread_id") else self.channel_id)
         shown = o.get("via") == "discord" or (o.get("via") == "mcp" and t["kind"] == "agent.run")  # coordinator runs too
         if not shown and not (o.get("via") == "schedule" and terminal):
             return
@@ -625,8 +728,11 @@ class DiscordHubBot(Notifier):
                                                 **({"message_reference": {"message_id": o["message_id"], "fail_if_not_exists": False}}
                                                    if o.get("message_id") else {})}, timeout_s=30.0)
             o["status_message_id"] = str(r.get("id") or "")
+            if t["kind"] == "agent.run":
+                self._open_thread(t, o, ch)
             self.hub.store.update_task(tid, origin=o)
             self._last_edit[tid] = time.monotonic()
+            self._pinboard()
         else:
             now = time.monotonic()
             if not (terminal or force) and now - self._last_edit.get(tid, 0) < EDIT_EVERY_S:
@@ -641,6 +747,8 @@ class DiscordHubBot(Notifier):
         if terminal and not o.get("final_posted"):
             o["final_posted"] = True
             self.hub.store.update_task(tid, origin=o)
+            self._pinboard()
+            ch = o.get("thread_id") or ch  # the report goes into the task's thread
             arts = [a for a in t.get("artifacts") or [] if a.get("path") and os.path.isfile(a["path"])]
             res = t.get("result") if isinstance(t.get("result"), dict) else {}
             whole = len(str(res.get("report") or "")) <= REPORT_LIMIT  # the message already shows all of it
@@ -652,7 +760,72 @@ class DiscordHubBot(Notifier):
                 text = report or f"📎 `{tid}` artifacts"
                 text += "".join(f"\n📦 {a['name']} ({a.get('size', 0) / 2**20:.0f} MiB, too big for Discord): {a.get('url', '')}"
                                 for a in big)
-                self.post(text, ch, small)
+                r = self.post(text, ch, small)
+                if o.get("thread_id") and report and (r or {}).get("id"):
+                    try:  # easy to find again: the thread's pinned message is the report
+                        self.rest.pin_message(ch, str(r["id"]))
+                    except Exception:
+                        pass
+
+    # ---- threads and the 📌 board ----------------------------------------------------------
+    def _threads_on(self) -> bool:
+        return bool((self.hub.cfg.discord or {}).get("threads", True)) and hasattr(self.rest, "start_thread")
+
+    def _open_thread(self, t: dict[str, Any], o: dict[str, Any], ch: str) -> None:
+        """Each agent run gets a thread on its status message: the report lands there, and a reply there
+        carries on with the task. A follow-up started from a thread stays in it."""
+        if not self._threads_on():
+            return
+        if o.get("thread_id"):
+            self.hub.store.meta_set(f"thread:{o['thread_id']}", t["task_id"])
+            return
+        if not self.hub.store.meta_get("guild_id", "") or not o.get("status_message_id"):
+            return  # DMs have no threads
+        try:
+            name = f"{t['task_id']} · {t.get('repo')} · {str((t.get('params') or {}).get('prompt') or '')[:60]}"
+            th = self.rest.start_thread(ch, o["status_message_id"], name)
+            if th.get("id"):
+                o["thread_id"] = str(th["id"])
+                self.hub.store.meta_set(f"thread:{th['id']}", t["task_id"])
+        except Exception as e:
+            print(json.dumps({"event": "discord_thread_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
+
+    def _pinboard(self) -> None:
+        """One pinned "📌 Running" message in the channel, edited as agent runs start and end."""
+        if not (self.hub.cfg.discord or {}).get("pinboard", True) or not hasattr(self.rest, "pin_message"):
+            return
+        st = self.hub.store
+        guild = st.meta_get("guild_id", "") or ""
+        if not guild:
+            return
+        lines = []
+        for t in st.active_tasks():
+            if t["kind"] != "agent.run":
+                continue
+            o = t.get("origin") or {}
+            where = o.get("thread_id") or ""
+            link = f"https://discord.com/channels/{guild}/{where}" if where else ""
+            prompt = str((t.get("params") or {}).get("prompt") or "").split("\n")[0][:70]
+            lines.append(f"⚙️ `{t['task_id']}` **{t.get('repo')}** · {(t.get('params') or {}).get('agent')} · "
+                         f"{t.get('worker_id') or 'waiting'} · {prompt}" + (f" · {link}" if link else ""))
+        text = "📌 **Running**\n" + ("\n".join(lines[:15]) if lines else "Nothing is running.") + \
+            f"\n-# updated {time.strftime('%H:%M')}"
+        mid = st.meta_get("pinboard", "") or ""
+        try:
+            if mid:
+                try:
+                    self.rest.edit_raw_payload(self.channel_id, mid, {"content": text[:1990], "allowed_mentions": {"parse": []}})
+                    return
+                except Exception:
+                    pass  # deleted: post a new one
+            if not lines:
+                return
+            r = self.rest.send_raw_payload(self.channel_id, {"content": text[:1990], "allowed_mentions": {"parse": []}}, timeout_s=30.0)
+            if r.get("id"):
+                st.meta_set("pinboard", str(r["id"]))
+                self.rest.pin_message(self.channel_id, str(r["id"]))
+        except Exception as e:
+            print(json.dumps({"event": "discord_pinboard_error", "error": repr(e)[:200]}), file=sys.stderr, flush=True)
 
     def nudge_check(self) -> int:
         """Log messages that have waited too long for the coordinator (once each). Returns how many."""
@@ -754,10 +927,15 @@ class DiscordHubBot(Notifier):
                                 self.me = str((d.get("user") or {}).get("id") or "")
                                 print(json.dumps({"event": "discord_ready", "bot_user_id": self.me}), flush=True)
                                 asyncio.ensure_future(asyncio.to_thread(self.announce_restart))
+                                from hub.slash import app_id_from_ready
+
+                                asyncio.ensure_future(asyncio.to_thread(self.slash.register, app_id_from_ready(d)))
                             elif ev == "MESSAGE_CREATE":
                                 asyncio.ensure_future(self._on_message(d))
                             elif ev == "INTERACTION_CREATE" and d.get("type") in (3, 5):  # button/select, modal submit
                                 asyncio.ensure_future(asyncio.to_thread(self.panel.handle_interaction, d, self.allowed))
+                            elif ev == "INTERACTION_CREATE" and d.get("type") in (2, 4):  # slash command, autocomplete
+                                asyncio.ensure_future(asyncio.to_thread(self.slash.handle, d))
             except asyncio.CancelledError:
                 break
             except Exception as e:

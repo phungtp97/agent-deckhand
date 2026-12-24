@@ -525,15 +525,17 @@ class BotUnit(unittest.TestCase):
         self.state.store.meta_set("coordinator_last_poll", str(time.time()))
         self.bot.handle_message({**self.msg("what is w1 doing?"), "id": "M9"})
         m.call("inbox_next", {}, ALL)
+        time.sleep(0.3)  # the status message shows up as soon as the message is taken
         n = len(self.rest.sent)
+        status = self.rest.sent[n - 1]
+        self.assertIn("Working on it", status[1]["content"])
+        self.assertIn("👀 reading the message", status[1]["content"])
+        self.assertEqual(status[1]["message_reference"]["message_id"], "M9")
+        sid = str(n)
         m.call("inbox_peek", {}, ALL)  # the wake-up hook polls with the same token: not shown
         self.assertEqual(len(self.rest.sent), n)
         m.call("workers", {}, ALL)
-        status = self.rest.sent[n]
-        self.assertIn("Working on it", status[1]["content"])
-        self.assertIn("🖥️ workers", status[1]["content"])
-        self.assertEqual(status[1]["message_reference"]["message_id"], "M9")
-        sid = str(n + 1)
+        self.assertIn("🖥️ workers", self.rest.edits[-1][2]["content"])
         m.call("progress", {"text": "checking its last run"}, ALL)
         self.assertIn("💬 checking its last run", self.rest.edits[-1][2]["content"])
         self.assertEqual(self.rest.edits[-1][1], sid)
@@ -804,8 +806,8 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         self.assertIn("NOTES.md", t["result"]["git_status"])
         self.assertNotIn(".deckhand", t["result"]["git_status"])
         self.assertEqual(t["result"]["report"], "fake report: built it")
-        self.assertEqual(t["result"]["out_files"], ["REPORT.md"])
-        self.assertEqual([a["name"] for a in t["artifacts"] or []], ["REPORT.md"])
+        self.assertEqual([os.path.basename(f) for f in t["result"]["out_files"]], ["REPORT.md", "changes.diff"])
+        self.assertEqual([a["name"] for a in t["artifacts"] or []], ["REPORT.md", "changes.diff"])
         log = self.hub.state.task_log(t["task_id"])["log_tail"]
         self.assertTrue(any("step 3" in ln for ln in log), log)
         # claimed tests pass, no test command in the log -> flagged
@@ -987,6 +989,30 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         self.assertIn("HttpOnly", hdr["Set-Cookie"])
         self.assertEqual((await asyncio.to_thread(call, "GET", path))[0], 403)  # one use
         self.assertEqual((await asyncio.to_thread(call, "GET", "/setup", None, cookie))[0], 200)
+        # the dashboard and its API: locked for anyone on the tailnet (the coordinator's VM too) until a ui link is used
+        from hub.setup import make_ui_link
+        for pth in ("/ui", "/api/state", "/api/audit", "/api/latency"):
+            self.assertEqual((await asyncio.to_thread(call, "GET", pth))[0], 401, pth)
+        self.assertEqual((await asyncio.to_thread(call, "GET", "/api/state", None, cookie))[0], 200)  # a setup session also works
+        ui = make_ui_link(self.hub.store, self.cfg, "127.0.0.1")
+        st, hdr, _ = await asyncio.to_thread(call, "GET", "/ui?" + ui["url"].split("/ui?", 1)[1])
+        self.assertEqual(st, 200)
+        self.assertIn("Max-Age=2592000", hdr["Set-Cookie"])
+        uic = hdr["Set-Cookie"].split(";")[0]
+        st, _, raw = await asyncio.to_thread(call, "GET", "/api/audit", None, uic)
+        self.assertEqual(st, 200)
+        self.assertIsInstance(json.loads(raw), list)
+        self.assertEqual((await asyncio.to_thread(call, "GET", "/manifest.webmanifest"))[0], 200)
+        from hub.server import local_token  # the CLI on the hub machine reads the state without a browser session
+
+        def local(path):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.request("GET", path, headers={"X-Deckhand-Local": local_token(self.cfg.data_dir)})
+            r = c.getresponse()
+            r.read()
+            c.close()
+            return r.status
+        self.assertEqual(await asyncio.to_thread(local, "/api/state"), 200)
         # calls need the cookie and the custom header
         self.assertEqual((await asyncio.to_thread(call, "POST", "/api/setup/join", {"worker_id": "mac-c", "allow": ["demo"]}, cookie, False))[0], 401)
         self.assertEqual((await asyncio.to_thread(call, "POST", "/api/setup/join", {"worker_id": "Bad Id", "allow": ["demo"]}, cookie))[0], 400)
@@ -1089,9 +1115,6 @@ class HubE2E(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.hub.state.secret_for("mac-z"))
         self.assertFalse(HubConfig.load(cfg_path).allow_shared_secret)
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ProgressLineUnit(unittest.TestCase):
@@ -1634,3 +1657,353 @@ class WatchUnit(unittest.TestCase):
         self.assertEqual(edits[0][0], "M1")
         self.assertIn("was offline for 40 min", edits[0][1])
 
+
+
+class ThreadRest(FakeRest):
+    def start_thread(self, ch, mid, name, archive_min=1440):
+        self.threads = getattr(self, "threads", [])
+        self.threads.append((ch, mid, name))
+        return {"id": f"TH{len(self.threads)}"}
+
+    def pin_message(self, ch, mid):
+        self.pins = getattr(self, "pins", [])
+        self.pins.append((ch, mid))
+        return {"ok": True}
+
+
+_SEQ = [1000]
+
+
+def finish(state, tid, status="succeeded", **res):
+    t = state.store.task(tid)
+    _SEQ[0] += 1
+    state.handle_event(t["worker_id"], {"type": "task.result", "seq": _SEQ[0], "task_id": tid,
+                                        "status": status, "result": {"branch": f"deckhand/{tid}", "base": "abc1234", **res}})
+
+
+class Batch1Unit(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.cfg = cfg_for(self.tmp)
+        self.cfg.tokens = [{"name": "test", "repos": ["*"]}]
+        self.state = HubState(self.cfg, Store(":memory:"), SECRET)
+        online(self.state, "w1", {**CAPS, "coding_agents": ["agy", "codex"]})
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_budget_report_shows_and_warns_once(self):
+        from hub.control import AlertWatch, coordinator_line
+        m = HubMcp(self.state)
+        r = m.call("coordinator_report", {"spent_usd": 4.1, "limit_usd": 5, "today_usd": 0.2, "credits_left_usd": 6.86}, ALL)
+        self.assertFalse(r.get("isError"), r)
+        line = coordinator_line(self.state.store)
+        self.assertIn("$4.10 / $5.00", line)
+        self.assertIn("credits left $6.86", line)
+        posted = []
+        aw = AlertWatch(self.state, lambda t, c: posted.append(t) or {"id": "B"}, off=["update", "disk", "offline", "coordinator"])
+        aw.tick()
+        aw.tick()
+        self.assertEqual(len([p for p in posted if "82%" in p]), 1)
+        m.call("coordinator_report", {"spent_usd": 5.0, "limit_usd": 5}, ALL)
+        aw.tick()
+        self.assertTrue(any("at the cap" in p for p in posted))
+
+    def test_coordinator_silence_one_message_then_back(self):
+        from hub.control import AlertWatch
+        st = self.state.store
+        st.meta_set("coordinator_last_poll", str(time.time() - 1200))
+        st.inbox_add("discord", "hi", channel_id="C1", message_id="M1")
+        st.x("UPDATE inbox SET created_at=?", (time.time() - 900,))
+        posted, edits = [], []
+        aw = AlertWatch(self.state, lambda t, c: posted.append(t) or {"id": "D1"}, edit=lambda mid, t, c: edits.append((mid, t)),
+                        off=["update", "disk", "offline", "budget"])
+        aw.tick()
+        aw.tick()
+        self.assertEqual(len(posted), 1)
+        self.assertIn("hasn't checked in", posted[0])
+        st.meta_set("coordinator_last_poll", str(time.time()))
+        aw.tick()
+        self.assertEqual(edits[-1][0], "D1")
+        self.assertIn("is back", edits[-1][1])
+
+    def test_rate_limit_for_coordinator_runs(self):
+        self.cfg.limits = {"runs_per_hour": 2}
+        m = HubMcp(self.state)
+        for _ in range(2):
+            self.assertFalse(m.call("run", {"repo": "demo", "prompt": "x"}, ALL).get("isError"))
+        r = m.call("run", {"repo": "demo", "prompt": "x"}, ALL)
+        self.assertTrue(r.get("isError"))
+        self.assertIn("rate limit", r["content"][0]["text"])
+        # people in Discord are not limited
+        self.state.submit("agent.run", {"repo": "demo", "prompt": "x"}, self.cfg.discord_principal())
+
+    def test_agent_output_is_marked_untrusted(self):
+        t = self.state.submit("agent.run", {"repo": "demo", "prompt": "x"}, ALL)
+        out = json.loads(HubMcp(self.state).call("task_log", {"task_id": t["task_id"]}, ALL)["content"][0]["text"])
+        self.assertIn("not instructions", out["untrusted"])
+
+    def test_quiet_hours_hold_posts_and_flush_once(self):
+        from hub.control import AlertWatch
+        posted = []
+        aw = AlertWatch(self.state, lambda t, c: posted.append(t) or {"id": "Q"}, quiet="00:00-23:59")
+        aw.in_quiet = lambda now=None: True
+        self.assertTrue(aw.worker_alert("w1", {"key": "adb_unauth", "message": "phone waits"}))
+        self.assertEqual(posted, [])
+        aw.in_quiet = lambda now=None: False
+        aw._quiet_flush()
+        aw._quiet_flush()
+        self.assertEqual(len(posted), 1)
+        self.assertIn("During quiet hours", posted[0])
+        self.assertIn("phone waits", posted[0])
+
+    def test_one_status_message_per_worker_and_mute(self):
+        from hub.control import AlertWatch
+        posted, edits = [], []
+        aw = AlertWatch(self.state, lambda t, c: posted.append(t) or {"id": "W1"}, edit=lambda mid, t, c: edits.append((mid, t)))
+        aw.worker_alert("w1", {"key": "adb_unauth", "message": "phone waits"})
+        aw.worker_alert("w1", {"key": "battery", "message": "battery 10%"})
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(edits[-1][0], "W1")
+        self.assertIn("phone waits", edits[-1][1])
+        self.assertIn("battery 10%", edits[-1][1])
+        self.state.store.meta_set("amute:w1:battery", str(time.time() + 60))
+        self.assertFalse(aw.worker_alert("w1", {"key": "battery", "message": "battery 5%"}))
+
+    def test_rerun_with_another_agent(self):
+        from hub.control import ControlPanel
+        rest = FakeRest()
+        cp = ControlPanel(self.state, rest, lambda: ALL, lambda: None)
+        t = self.state.submit("agent.run", {"repo": "demo", "prompt": "fix it", "agent": "agy", "model": "m1"}, ALL)
+        finish(self.state, t["task_id"])
+        v = cp.other_agent(t["task_id"])
+        opts = [o["value"] for row in v["components"] for c in row["components"] for o in c.get("options", [])]
+        self.assertEqual(opts, ["codex"])
+        cp._dispatch("trerunw", t["task_id"], "i", "k", "C1", "M1", ["codex"], {})
+        new = self.state.store.tasks(limit=1)[0]
+        self.assertEqual(new["params"]["agent"], "codex")
+        self.assertNotIn("model", new["params"])
+        self.assertEqual(new["params"]["prompt"], "fix it")
+
+    def test_chain_and_review_start_on_the_same_branch(self):
+        m = HubMcp(self.state)
+        r = json.loads(m.call("run", {"repo": "demo", "prompt": "build it", "then": [{"prompt": "add tests"}],
+                                      "review_with": "codex"}, ALL)["content"][0]["text"])
+        finish(self.state, r["task_id"], report="built")
+        step2 = self.state.store.tasks(limit=1)[0]
+        self.assertNotEqual(step2["task_id"], r["task_id"])
+        self.assertTrue(step2["params"]["prompt"].startswith("add tests"))
+        self.assertIn("built", step2["params"]["prompt"])
+        self.assertEqual(step2["params"]["branch"], f"deckhand/{r['task_id']}")
+        finish(self.state, step2["task_id"])
+        review = self.state.store.tasks(limit=1)[0]
+        self.assertEqual(review["params"]["agent"], "codex")
+        self.assertIn("Do not change any code", review["params"]["prompt"])
+        self.assertIn("abc1234", review["params"]["prompt"])
+        finish(self.state, review["task_id"])
+        self.assertEqual(self.state.store.tasks(limit=1)[0]["task_id"], review["task_id"], "the chain ends")
+
+    def test_failed_step_stops_the_chain(self):
+        m = HubMcp(self.state)
+        r = json.loads(m.call("run", {"repo": "demo", "prompt": "a", "then": [{"prompt": "b"}]}, ALL)["content"][0]["text"])
+        finish(self.state, r["task_id"], status="failed")
+        self.assertEqual(self.state.store.tasks(limit=1)[0]["task_id"], r["task_id"])
+
+    def test_brain_notes_and_history(self):
+        m = HubMcp(self.state)
+        call = lambda n, a: json.loads(m.call(n, a, ALL)["content"][0]["text"])  # noqa: E731
+        self.assertFalse(call("brain_write", {"path": "repos/demo.md", "text": "test with `flutter test --no-pub`"}).get("error"))
+        call("brain_write", {"path": "decisions.md", "text": "riverpod over bloc"})
+        self.assertIn("flutter test", call("brain_read", {"path": "repos/demo.md"})["text"])
+        self.assertRegex(call("brain_read", {"path": "decisions.md"})["text"], r"- \d{4}-\d{2}-\d{2}: riverpod over bloc")
+        self.assertIn("repos/demo.md", [f["path"] for f in call("brain_read", {})["files"]])
+        for bad in ("../hub.json", "repos/../../x.md", "notes/.git"):
+            self.assertIn("error", call("brain_write", {"path": bad, "text": "x"}))
+        self.assertIn("error", call("brain_write", {"path": "notes/k.md", "text": "dhk_" + "a" * 30}))
+        self.state.store.inbox_add("discord", "the login crash is back", channel_id="C1")
+        self.state.submit("agent.run", {"repo": "demo", "prompt": "fix the login crash"}, ALL)
+        h = call("history_search", {"query": "login crash"})
+        self.assertEqual({x["kind"] for x in h["history"]}, {"message", "task"})
+        self.assertEqual(call("history_search", {"query": "riverpod"})["notes"][0]["path"], "decisions.md")
+        if shutil.which("git"):
+            log = subprocess.run(["git", "-C", os.path.join(self.tmp, "brain"), "log", "--oneline"], capture_output=True, text=True).stdout
+            self.assertGreaterEqual(len(log.splitlines()), 3)
+
+    def test_presets_slash_commands_ask_and_matrix(self):
+        rest = FakeRest()
+        bot = DiscordHubBot(self.state, rest, "C1", ["U1"])
+        bot.me = "BOT"
+        m = lambda text, i="M1": {"id": i, "channel_id": "C1", "guild_id": "G", "content": f"<@BOT> {text}",  # noqa: E731
+                                  "author": {"id": "U1"}, "mentions": [{"id": "BOT"}]}
+        self.assertIn("Preset **lint**", bot.handle_message(m("preset save lint demo codex run the linter and fix warnings")))
+        self.assertIn("lint", bot.handle_message(m("preset")))
+        self.assertIsNone(bot.handle_message(m("p lint only the lib folder")))
+        t = self.state.store.tasks(limit=1)[0]
+        self.assertEqual(t["params"]["agent"], "codex")
+        self.assertIn("only the lib folder", t["params"]["prompt"])
+        # slash: autocomplete and /run, only for allowed users
+        inter = lambda typ, name, opts, user="U1": {"id": "I", "token": "T", "type": typ, "channel_id": "C1",  # noqa: E731
+                                                     "member": {"user": {"id": user}}, "data": {"name": name, "options": opts}}
+        bot.slash.handle(inter(4, "run", [{"name": "repo", "value": "de", "focused": True}]))
+        self.assertEqual(rest.responses[-1][0], 8)
+        self.assertEqual([c["value"] for c in rest.responses[-1][1]["choices"]], ["demo"])
+        bot.slash.handle(inter(4, "preset", [{"name": "name", "value": "", "focused": True}]))
+        self.assertEqual(rest.responses[-1][1]["choices"][0]["value"], "lint")
+        bot.slash.handle(inter(2, "run", [{"name": "repo", "value": "demo"}, {"name": "prompt", "value": "add dark mode"},
+                                          {"name": "minutes", "value": 45}, {"name": "review_with", "value": "codex"}]))
+        self.assertIn("started", rest.responses[-1][1]["content"])
+        t = self.state.store.tasks(limit=1)[0]
+        self.assertEqual((t["params"]["timeout_s"], t["params"]["then"][0]["agent"]), (2700, "codex"))
+        n = len(self.state.store.tasks(limit=50))
+        bot.slash.handle(inter(2, "run", [{"name": "repo", "value": "demo"}, {"name": "prompt", "value": "x"}], user="U9"))
+        self.assertIn("can't use", rest.responses[-1][1]["content"])
+        self.assertEqual(len(self.state.store.tasks(limit=50)), n)
+        bot.slash.handle(inter(2, "schedule", [{"name": "name", "value": "morning"}, {"name": "cron", "value": "0 8 * * *"},
+                                               {"name": "prompt", "value": "digest please"}]))
+        self.assertEqual(self.state.store.q("SELECT name FROM schedules")[0]["name"], "morning")
+        # 💬 Ask on a task: a modal, then the question reaches the coordinator with the task attached
+        bot.panel._dispatch("task_ask", t["task_id"], "i", "k", "C1", "M5")
+        self.assertEqual(rest.responses[-1][0], 9)
+        bot.panel._dispatch("task_askm", t["task_id"], "i", "k", "C1", "M5", [], {"q": "why so slow?", "__by": "me"})
+        row = self.state.store.inbox_waiting()[-1]
+        self.assertIn("why so slow?", row["content"])
+        self.assertEqual(json.loads(row["reply_to"])["task_id"], t["task_id"])
+        self.assertIn("✅agy", bot.panel.matrix()["content"])
+
+    def test_artifact_cleanup_by_age_and_total_size(self):
+        hub = Hub(self.cfg, SECRET, store=Store(":memory:"))
+        os.makedirs(hub.art_dir, exist_ok=True)
+        now = time.time()
+        for i, (age_d, mb) in enumerate([(30, 1), (3, 2), (2, 2), (1, 2)]):
+            d = os.path.join(hub.art_dir, f"t-{i}")
+            os.makedirs(d)
+            with open(os.path.join(d, "f.bin"), "wb") as f:
+                f.write(b"x" * mb * 2**20)
+            os.utime(d, (now - age_d * 86400, now - age_d * 86400))
+        self.cfg.artifact_total_mb = 5
+        self.assertEqual(hub.cleanup_artifacts(), 2)  # t-0 too old, then t-1 (oldest) to get under 5 MiB
+        self.assertEqual(sorted(os.listdir(hub.art_dir)), ["t-2", "t-3"])
+
+    def test_setup_page_coordinator_test(self):
+        from hub.setup import Setup
+        su = Setup(self.state)
+        iid = su.coordinator_test({"op": "send"})["inbox_id"]
+        self.assertEqual(su.coordinator_test({"op": "check", "inbox_id": iid}), {"claimed": False, "replied": False})
+        m = HubMcp(self.state)
+        row = json.loads(m.call("inbox_next", {}, ALL)["content"][0]["text"])
+        self.assertEqual(row["inbox_id"], iid)
+        m.call("reply", {"inbox_id": iid, "text": "ready"}, ALL)
+        out = su.coordinator_test({"op": "check", "inbox_id": iid})
+        self.assertTrue(out["replied"])
+        self.assertEqual(out["reply"], "ready")
+
+    def test_wireless_adb_kept_alive_and_reconnected(self):
+        from unittest import mock
+
+        from worker import watch
+        w = watch.WorkerWatch(self.tmp, "mac-b")
+        dev = "adb-R58M15M4S6R-iLiuB5._adb-tls-connect._tcp"
+        calls = []
+
+        def run(cmd, timeout):
+            calls.append(cmd[1:])
+            if cmd[1:3] == ["mdns", "services"]:
+                return f"List of discovered mdns services\nadb-R58M15M4S6R-iLiuB5\t_adb-tls-connect._tcp\t192.168.1.5:37011\n"
+            return ""
+        with mock.patch.object(watch, "_run", run):
+            w._keep_wireless("adb", {dev: "device", "emulator-5554": "device"})
+            self.assertEqual(calls, [["-s", dev, "shell", "true"]])  # emulators are left alone
+            calls.clear()
+            w._keep_wireless("adb", {})
+            self.assertEqual(calls, [["mdns", "services"], ["connect", "192.168.1.5:37011"]])
+            calls.clear()
+            w._keep_wireless("adb", {"10.0.0.7:5555": "device"})
+            w._keep_wireless("adb", {})
+            self.assertIn(["connect", "10.0.0.7:5555"], calls)
+
+    def test_export_import_round_trip(self):
+        import argparse
+
+        from hub import cli
+        from hub import brain
+        brain.write(self.tmp, "repos/demo.md", "uses fvm", "append", re.compile("dhk_"), "t")
+        cfg_path = os.path.join(self.tmp, "hub.json")
+        self.cfg.save(cfg_path)
+        src = Store(os.path.join(self.tmp, "hub.sqlite3"))
+        src.meta_set("brief:saved", json.dumps({"additions": "be brief"}))
+        src.meta_set("preset:lint", json.dumps({"repo": "demo", "prompt": "lint"}))
+        src.meta_set("discord_token_hint", "x")  # not exported
+        add_schedule(src, "morning", "0 8 * * *", {"type": "digest", "hours": 24}, "test")
+        out = os.path.join(self.tmp, "export.json")
+        self.assertEqual(cli.cmd_export(argparse.Namespace(config=cfg_path, file=out)), 0)
+        raw = open(out).read()
+        self.assertNotIn("discord_token_hint", raw)
+        new = tempfile.mkdtemp()
+        try:
+            c2 = cfg_for(new)
+            c2_path = os.path.join(new, "hub.json")
+            c2.save(c2_path)
+            self.assertEqual(cli.cmd_import(argparse.Namespace(config=c2_path, file=out, replace_brain=False)), 0)
+            st2 = Store(os.path.join(new, "hub.sqlite3"))
+            self.assertEqual(st2.q("SELECT name FROM schedules")[0]["name"], "morning")
+            self.assertIn("be brief", st2.meta_get("brief:saved"))
+            self.assertIn("fvm", brain.read(new, "repos/demo.md")["text"])
+        finally:
+            shutil.rmtree(new, ignore_errors=True)
+
+    def test_wake_on_lan_through_a_worker_on_the_same_network(self):
+        from hub.control import ControlPanel
+        from worker.hubtasks import send_wol
+        lan = lambda ip, mac: {**CAPS, "lan": [{"if": "en0", "mac": mac, "ip": ip, "netmask": "255.255.255.0"}]}  # noqa: E731
+        self.state.store.upsert_worker("mac-b", online=0, caps=lan("192.168.1.20", "aa:bb:cc:dd:ee:ff"), session_id="s", last_seen=time.time() - 3600)
+        online(self.state, "macmini", lan("192.168.1.10", "11:22:33:44:55:66"))
+        cp = ControlPanel(self.state, FakeRest(), lambda: ALL, lambda: None)
+        self.assertEqual(cp.waker("mac-b"), ("macmini", "aa:bb:cc:dd:ee:ff", "192.168.1.255"))
+        self.assertIn("Wake (via macmini)", json.dumps(cp.worker("mac-b")))
+        cp._dispatch("wwol", "mac-b", "i", "k", "C1", "M1")
+        t = self.state.store.tasks(limit=1)[0]
+        self.assertEqual((t["worker_id"], t["params"]["action"], t["params"]["mac"]), ("macmini", "wol", "aa:bb:cc:dd:ee:ff"))
+        self.state.store.upsert_worker("macmini", caps=lan("10.0.0.5", "11:22:33:44:55:66"))
+        self.assertIsNone(cp.waker("mac-b"), "different network: no wake button")
+        self.assertIn("error", send_wol("zz:zz"))
+        self.assertIn("error", send_wol("aa:bb:cc:dd:ee:ff", "8.8.8.8"))
+
+    def test_thread_per_task_reply_continues_and_pinboard(self):
+        rest = ThreadRest()
+        bot = DiscordHubBot(self.state, rest, "C1", ["U1"])
+        bot.me = "BOT"
+        self.state.store.meta_set("guild_id", "G")
+        bot.handle_message({"id": "M1", "channel_id": "C1", "guild_id": "G", "content": "<@BOT> run demo build the app",
+                            "author": {"id": "U1"}, "mentions": [{"id": "BOT"}]})
+        t = self.state.store.tasks(limit=1)[0]
+        bot.task_update("task.created", t["task_id"])
+        self.assertEqual(rest.threads[0][0], "C1")
+        o = self.state.store.task(t["task_id"])["origin"]
+        self.assertEqual(o["thread_id"], "TH1")
+        board = [p for _, p, _ in rest.sent if "📌" in p.get("content", "")]
+        self.assertIn(t["task_id"], board[0]["content"])
+        self.assertIn(("C1", str(rest.n)), rest.pins)
+        # a reply in the thread while it runs: queued as the next step
+        reply = {"id": "R1", "channel_id": "TH1", "guild_id": "G", "content": "also add a dark mode", "author": {"id": "U1"}}
+        self.assertTrue(bot.is_for_me(reply))
+        self.assertIn("next step", bot.handle_message(reply))
+        finish(self.state, t["task_id"], report="done")
+        bot.task_update("task.result", t["task_id"])
+        nxt = self.state.store.tasks(limit=1)[0]
+        self.assertTrue(nxt["params"]["prompt"].startswith("also add a dark mode"))
+        self.assertEqual(nxt["origin"]["thread_id"], "TH1")
+        self.assertTrue(any(ch == "TH1" and "Report" in p.get("content", "") for ch, p, _ in rest.sent), "report in the thread")
+        # after it finished, a reply starts a new task in the same thread, no new thread
+        bot.task_update("task.created", nxt["task_id"])
+        self.assertEqual(len(rest.threads), 1)
+        finish(self.state, nxt["task_id"])
+        self.assertIsNone(bot.handle_message({**reply, "id": "R2", "content": "now fix the colors"}))
+        last = self.state.store.tasks(limit=1)[0]
+        self.assertTrue(last["params"]["prompt"].startswith("now fix the colors"))
+        self.assertEqual(last["params"]["branch"], f"deckhand/{nxt['task_id']}")
+        # someone else in the thread is ignored
+        self.assertFalse(bot.is_for_me({**reply, "author": {"id": "U9"}}))
+
+
+if __name__ == "__main__":
+    unittest.main()

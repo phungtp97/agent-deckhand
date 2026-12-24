@@ -117,6 +117,30 @@ def _dir_size(path: str) -> int:
     return total
 
 
+def budget(st) -> dict[str, Any]:
+    try:
+        return json.loads(st.meta_get("coordinator_budget", "") or "{}")
+    except ValueError:
+        return {}
+
+
+def coordinator_line(st) -> str:
+    """🧭 who coordinates, when it last checked in, and its spend when it reports one (coordinator_report)."""
+    last = float(st.meta_get("coordinator_last_poll", "0") or 0)
+    name = st.meta_get("coordinator_name", "") or ""
+    s = f"🧭 Coordinator{(' ' + name) if name else ''}: {('last check ' + ago(last)) if last else 'not connected'}"
+    b = budget(st)
+    if b.get("spent_usd") is not None:
+        cap = f" / ${b['limit_usd']:.2f}" if b.get("limit_usd") else ""
+        s += f"\n💸 Spend: ${b['spent_usd']:.2f}{cap} ({b.get('period', 'month')})"
+        if b.get("today_usd") is not None:
+            s += f" · today ${b['today_usd']:.2f}"
+        if b.get("credits_left_usd") is not None:
+            s += f" · credits left ${b['credits_left_usd']:.2f}"
+        s += f" · {ago(b.get('at'))}"
+    return s
+
+
 def pushable(t: dict[str, Any]) -> bool:
     res = t.get("result") or {}
     b = str((res.get("branch") if isinstance(res, dict) else "") or "")
@@ -131,8 +155,10 @@ def task_components(t: dict[str, Any]) -> list[dict[str, Any]]:
         button("Log", f"tlog:{tid}", "📜"),
         button("Cancel", f"tcancel:{tid}", "🛑", DANGER) if live else None,
         button("Re-run", f"trerun:{tid}", "🔁", SUCCESS) if (not live and t["kind"] == "agent.run") else None,
+        button("Other agent", f"tother:{tid}", "🔀") if (not live and t["kind"] == "agent.run") else None,
         button("Push", f"tpush:{tid}", "📤") if pushable(t) else None,
         button("Unblock", f"tunblock:{tid}", "✅", SUCCESS) if t.get("blocked_reason") else None,
+        button("Ask", f"task_ask:{tid}", "💬"),
     )
 
 
@@ -182,12 +208,11 @@ class ControlPanel:
         active = self.hub.store.active_tasks()
         blocked = self.hub.blocked()
         inbox = len(self.hub.store.inbox_waiting())
-        last = float(self.hub.store.meta_get("coordinator_last_poll", "0") or 0)
         text = (
             "🎛️ **deckhand control**\n"
             f"🖥️ Workers: **{on}** online / {len(ws)}\n"
             f"⚙️ Running: **{len(active)}** · ⚠️ Blocked: **{len(blocked)}**\n"
-            f"🧭 Coordinator: {('last check ' + ago(last)) if last else 'not connected'} · 📨 Inbox: {inbox}\n"
+            f"{coordinator_line(self.hub.store)}\n📨 Inbox: {inbox}\n"
             f"🕒 Updated {time.strftime('%H:%M:%S')}"
         )
         return view(text, rows(
@@ -211,8 +236,28 @@ class ControlPanel:
             lines.append(f"{dot} **{w['worker_id']}** · {_short_os(w.get('os'))} · 🤖 {','.join(w['coding_agents']) or '—'}"
                          f" · 📱 {dev} · ⚙️ {len(w['active_tasks'])}{extra}"
                          + ("" if w["online"] else f" · seen {ago(w['last_seen'])}"))
-        btns = [button(w["worker_id"], f"w:{w['worker_id']}", "🟢" if w["online"] else "⚫") for w in ws[:20]]
-        return view("\n".join(lines), rows(*btns, back()))
+        btns = [button(w["worker_id"], f"w:{w['worker_id']}", "🟢" if w["online"] else "⚫") for w in ws[:18]]
+        return view("\n".join(lines), rows(*btns, button("What can run where", "matrix", "🧩"), back()))
+
+    def matrix(self) -> dict[str, Any]:
+        """🧩 which worker can do what: agents, Android, Flutter, tmux, repos."""
+        ws = self.hub.workers_view()
+        agents = sorted({a for w in ws for a in w["coding_agents"]})
+        lines = ["🧩 **What can run where**"]
+        for w in ws:
+            a = w["android"] or {}
+            have = " ".join(f"{'✅' if x in w['coding_agents'] else '▫️'}{x}" for x in agents)
+            repos = w["repos"] if isinstance(w["repos"], str) else f"{len(w['repos'])} repos"
+            lines.append(f"{'🟢' if w['online'] else '⚫'} **{w['worker_id']}** · {have} · 📱{a.get('devices', 0)}"
+                         f"{'/SDK' if a.get('sdk') else ''} · 🐦{'✅' if w['flutter'] else '▫️'} · 🪟{'✅' if w.get('tmux') else '▫️'} · 📁 {repos}")
+        repo_map: dict[str, list[str]] = {}
+        for w in ws:
+            for r in ([] if isinstance(w["repos"], str) else w["repos"]):
+                repo_map.setdefault(r, []).append(w["worker_id"])
+        if repo_map:
+            lines.append("\n📁 **Repos**")
+            lines += [f"• **{r}**: {', '.join(v)}" for r, v in sorted(repo_map.items())[:25]]
+        return view("\n".join(lines), rows(button("Refresh", "matrix", "🔄"), back("workers")))
 
     def worker(self, wid: str, note: str = "") -> dict[str, Any]:
         w = next((x for x in self.hub.workers_view() if x["worker_id"] == wid), None)
@@ -235,7 +280,9 @@ class ControlPanel:
         if note:
             text += f"\n\n{note}"
         on = w["online"]
+        waker = None if on else self.waker(wid)
         return view(text, rows(
+            button(f"Wake (via {waker[0]})", f"wwol:{wid}", "⏰", PRIMARY) if waker else None,
             button("Run here", f"run:{wid}", "🚀", SUCCESS, disabled=not on or w["drained"]),
             button("Repos", f"wrepos:{wid}", "📁", disabled=not on), button("Doctor", f"wdoc:{wid}", "🩺", disabled=not on),
             button("Android", f"wand:{wid}", "📱"),
@@ -244,6 +291,27 @@ class ControlPanel:
             button("Update", f"wupd:{wid}", "⬆️", disabled=not on), button("Cleanup", f"wclean:{wid}", "🧹", disabled=not on),
             button("Refresh", f"w:{wid}", "🔄"), back("workers"),
         ))
+
+    def waker(self, wid: str) -> tuple[str, str, str] | None:
+        """(online worker on the same LAN, MAC to wake, broadcast address) for an offline worker, else None."""
+        import ipaddress
+
+        target = ((self.hub.store.worker(wid) or {}).get("caps") or {}).get("lan") or []
+        for w in self.hub.workers_view():
+            if not w["online"] or w["worker_id"] == wid:
+                continue
+            for mine in ((self.hub.store.worker(w["worker_id"]) or {}).get("caps") or {}).get("lan") or []:
+                try:
+                    net = ipaddress.IPv4Network(f"{mine['ip']}/{mine['netmask']}", strict=False)
+                except (ValueError, KeyError):
+                    continue
+                for t in target:
+                    try:
+                        if ipaddress.IPv4Address(t["ip"]) in net:
+                            return w["worker_id"], t["mac"], str(net.broadcast_address)
+                    except (ValueError, KeyError):
+                        continue
+        return None
 
     def android(self, wid: str) -> dict[str, Any]:
         w = next((x for x in self.hub.workers_view() if x["worker_id"] == wid), None)
@@ -254,8 +322,12 @@ class ControlPanel:
                 f"SDK: {'✅' if a.get('sdk') else '❌ not found'}\n"
                 f"🔌 Devices online: **{a.get('devices', 0)}** · 🧪 AVDs: {a.get('avds', 0)}")
         can = bool(w["online"] and a.get("devices"))
+        on = bool(w["online"] and a.get("sdk"))
         return view(text + ("" if can else "\n_Screenshot needs a connected device or a running emulator._"),
-                    rows(button("Screenshot", f"wshot:{wid}", "📸", PRIMARY, disabled=not can), back(f"w:{wid}")))
+                    rows(button("Screenshot", f"wshot:{wid}", "📸", PRIMARY, disabled=not can),
+                         button("Devices", f"wadb:{wid}", "📋", disabled=not on),
+                         button("Wake screens", f"wwake:{wid}", "☀️", disabled=not can),
+                         button("Reconnect Wi-Fi", f"wrecon:{wid}", "🔌", disabled=not on), back(f"w:{wid}")))
 
     def tasks(self, note: str = "") -> dict[str, Any]:
         ts = self.hub.store.visible_tasks(12)
@@ -372,10 +444,26 @@ class ControlPanel:
             button("Log", f"tlog:{tid}", "📜", PRIMARY),
             button("Cancel", f"tcancel:{tid}", "🛑", DANGER) if live else None,
             button("Re-run", f"trerun:{tid}", "🔁", SUCCESS) if (not live and t["kind"] == "agent.run") else None,
+            button("Other agent", f"tother:{tid}", "🔀") if (not live and t["kind"] == "agent.run") else None,
             button("Push", f"tpush:{tid}", "📤") if pushable(t) else None,
             button("Unblock", f"tunblock:{tid}", "✅", SUCCESS) if t.get("blocked_reason") else None,
-            button("Refresh", f"t:{tid}", "🔄"), back("tasks"),
+            button("Ask", f"task_ask:{tid}", "💬"), button("Refresh", f"t:{tid}", "🔄"), back("tasks"),
         ))
+
+    def other_agent(self, tid: str) -> dict[str, Any]:
+        """🔀 the same prompt again with another coding agent (one an online worker with the repo has)."""
+        t = self.hub.store.task(tid)
+        if not t:
+            return view(f"❓ unknown task `{tid}`", rows(back("tasks")))
+        was = (t.get("params") or {}).get("agent")
+        agents = sorted({a for w in self._run_targets("")
+                         if t.get("repo") in ((self.hub.store.worker(w["worker_id"]) or {}).get("caps", {}).get("repos") or [])
+                         for a in w["coding_agents"]} - {was})
+        if not agents:
+            return self.task(tid, f"⚠️ No other coding agent is online for `{t.get('repo')}`.")
+        opts = [{"label": a, "value": a, "emoji": {"name": "🤖"}} for a in agents]
+        return view(f"🔀 Run `{tid}` again with another agent (was **{was}**): same repo and prompt.",
+                    [select(f"trerunw:{tid}", "🤖 Agent…", opts), *rows(back(f"t:{tid}"))])
 
     def blocked(self) -> dict[str, Any]:
         b = self.hub.blocked()
@@ -410,7 +498,6 @@ class ControlPanel:
 
         st = self.hub.store
         ws = self.hub.workers_view()
-        last = float(st.meta_get("coordinator_last_poll", "0") or 0)
         data = self.hub.cfg.data_dir
         du = shutil.disk_usage(data)
         art = _dir_size(os.path.join(data, "artifacts")) / 2**20
@@ -421,7 +508,7 @@ class ControlPanel:
             "🏠 **Hub**\n"
             f"🏷️ Version: `{selfupdate.version()}` · ⏱️ up {dur(time.time() - self.hub.started_at)}\n"
             f"🖥️ Workers {sum(1 for w in ws if w['online'])}/{len(ws)} · ⚙️ running {len(st.active_tasks())} · ⚠️ blocked {len(self.hub.blocked())}\n"
-            f"🧭 Coordinator: {('last check ' + ago(last)) if last else 'not connected'} · 📨 inbox {len(st.inbox_waiting())}\n"
+            f"{coordinator_line(st)} · 📨 inbox {len(st.inbox_waiting())}\n"
             f"🌐 Public /mcp: {'on' if self.hub.cfg.public_mcp else 'off'} · ⏰ schedules {scheds}\n"
             f"💾 Disk {du.free / 2**30:.1f} GiB free ({du.free * 100 // max(du.total, 1)}%) · 📎 artifacts {art:.0f} MiB\n"
             f"📈 p50: {latl}"
@@ -430,7 +517,7 @@ class ControlPanel:
             text += f"\n\n{note}"
         return view(text, rows(
             button("Check update", "hcheck", "🔍"), button("Update hub", "hupd", "⬆️", PRIMARY),
-            button("Clean artifacts", "hclean", "🧹"), button("Setup link", "hsetup", "🛠️"),
+            button("Clean artifacts", "hclean", "🧹"), button("Setup link", "hsetup", "🛠️"), button("Dashboard", "hui", "📊"),
             button("Refresh", "hub", "🔄"), back(),
         ))
 
@@ -442,6 +529,16 @@ class ControlPanel:
         link = make_setup_link(self.hub.store, self.hub.cfg)
         return {"content": f"🛠️ Hub setup: <{link['url']}>\nOne use, valid {LINK_TTL_S // 60} min, opens only on the tailnet. "
                            "Only you can see this message.", "flags": EPHEMERAL, "allowed_mentions": {"parse": []}}
+
+    def ui_link(self) -> dict[str, Any]:
+        """📊 a one-use link to the read-only dashboard (tailnet only), shown only to the clicker; it keeps that
+        browser signed in for 30 days. Add it to the home screen to use it like an app."""
+        from hub.setup import make_ui_link
+
+        link = make_ui_link(self.hub.store, self.hub.cfg)
+        return {"content": f"📊 Dashboard: <{link['url']}>\nOne use, valid 10 min, tailnet only; that browser then stays signed in "
+                           "for 30 days. On a phone: Share → Add to Home Screen. Only you can see this message.",
+                "flags": EPHEMERAL, "allowed_mentions": {"parse": []}}
 
     def install(self) -> dict[str, Any]:
         from hub import selfupdate
@@ -509,6 +606,7 @@ class ControlPanel:
             "home": lambda: self.home(), "workers": lambda: self.workers(), "w": lambda: self.worker(arg),
             "wand": lambda: self.android(arg), "tasks": lambda: self.tasks(), "t": lambda: self.task(arg),
             "blocked": lambda: self.blocked(), "hub": lambda: self.hub_view(), "install": lambda: self.install(),
+            "matrix": lambda: self.matrix(),
         }
         if action in fast:
             return self._update(iid, itok, fast[action]())
@@ -539,6 +637,25 @@ class ControlPanel:
             self.hub.store.meta_set(f"devmute:{wid}:{dev}", "1")
             return self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, {
                 "content": f"🔕 No more messages about `{dev}` on {wid}.", "flags": EPHEMERAL, "allowed_mentions": {"parse": []}})
+        if action == "wwol":
+            wk = self.waker(arg)
+            if not wk:
+                return self._update(iid, itok, self.worker(arg, "⚠️ No online worker shares its network."))
+            try:
+                self.hub.submit("worker.control", {"action": "wol", "mac": wk[1], "broadcast": wk[2]}, self.principal(),
+                                worker_id=wk[0], control=True)
+            except (NoWorker, PolicyError, PermissionError, ValueError) as e:
+                return self._update(iid, itok, self.worker(arg, f"⛔ {e}"))
+            return self._update(iid, itok, self.worker(arg, f"⏰ Wake-on-LAN sent from **{wk[0]}**. A sleeping Mac wakes if "
+                                                            "\"Wake for network access\" is on (and on Wi-Fi only with a sleep proxy "
+                                                            "such as an Apple TV or HomePod); it reconnects within a minute."))
+        if action == "amute":
+            wid, _, key = arg.partition(":")
+            self.hub.store.meta_set(f"amute:{wid}:{key}", str(time.time() + 86400))
+            return self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, {
+                "content": f"🔕 No `{key}` alerts from {wid} for 24 h.", "flags": EPHEMERAL, "allowed_mentions": {"parse": []}})
+        if action == "hui":
+            return self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, self.ui_link())
         if action == "hsetup":
             return self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, self.setup_link())
         if action == "tlog":
@@ -551,15 +668,39 @@ class ControlPanel:
         if action == "tunblock":
             self.hub.unblock(arg, "cleared from the control panel")
             return self._update(iid, itok, self.task(arg, "✅ Unblocked."))
-        if action == "trerun":
+        if action == "task_ask":
+            return self.rest.respond_interaction(iid, itok, MODAL, {
+                "custom_id": f"{PREFIX}task_askm:{arg}", "title": f"💬 Ask about {arg}"[:45],
+                "components": [{"type": 1, "components": [{"type": 4, "custom_id": "q", "label": "Your question for the coordinator",
+                                                           "style": 2, "min_length": 2, "max_length": 2000, "required": True,
+                                                           "placeholder": "e.g. why did it fail? is it safe to push?"}]}]})
+        if action == "task_askm":
+            from hub.discord import progress_line
+
+            t = self.hub.store.task(arg)
+            q = str(fields.get("q") or "").strip()
+            if not t or not q:
+                return self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, {"content": "⚠️ unknown task", "flags": EPHEMERAL})
+            ref = json.dumps({"from": "hub bot", "text": progress_line(t)[:800], "task_id": arg}, ensure_ascii=False)
+            iid2 = self.hub.store.inbox_add("discord", f"About task {arg}: {q}", channel_id=ch, author_name=str(fields.get("__by") or ""),
+                                            reply_to=ref)
+            return self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, {
+                "content": f"💬 Asked the coordinator about `{arg}` (#{iid2}): {q[:300]}", "allowed_mentions": {"parse": []}})
+        if action == "tother":
+            return self._update(iid, itok, self.other_agent(arg))
+        if action in ("trerun", "trerunw"):
             t = self.hub.store.task(arg)
             p = dict((t or {}).get("params") or {})
+            if action == "trerunw" and vals:
+                p["agent"] = vals[0]
+                p.pop("model", None)  # a model name belongs to the agent it was written for
             p.pop("branch", None) if (p.get("branch") or "").startswith("deckhand/") else None
             try:
                 new = self.hub.submit("agent.run", p, self.principal(), origin={"via": "discord", "channel_id": ch})
             except (PolicyError, PermissionError, NoWorker, ValueError) as e:
                 return self._update(iid, itok, self.task(arg, f"⛔ {e}"))
-            return self._update(iid, itok, self.task(new["task_id"], f"🔁 Re-run of `{arg}` started."))
+            how = f" with **{p.get('agent')}**" if action == "trerunw" else ""
+            return self._update(iid, itok, self.task(new["task_id"], f"🔁 Re-run of `{arg}`{how} started."))
         if action == "perm":
             tid, rid, idx = (arg.split(":") + ["", "", ""])[:3]
             try:
@@ -573,9 +714,11 @@ class ControlPanel:
         if action == "tpush":
             t = self.hub.store.task(arg) or {}
             b = (t.get("result") or {}).get("branch", "")
-            return self._update(iid, itok, self.confirm(
-                f"Push branch `{b}` of **{t.get('repo')}** from **{t.get('worker_id')}** to its `origin` remote? "
-                "Never force; protected branches are refused.", f"cfm:tpush:{arg}", f"t:{arg}"))
+            return self._update(iid, itok, view(
+                f"❓ Push branch `{b}` of **{t.get('repo')}** from **{t.get('worker_id')}** to its `origin` remote? "
+                "Never force; protected branches are refused. A draft PR needs `gh` signed in on that worker.",
+                rows(button("Push", f"cfm:tpush:{arg}", "📤", DANGER), button("Push + draft PR", f"cfm:tpushpr:{arg}", "🔀", DANGER),
+                     button("No", f"t:{arg}", "❌"))))
         if action == "wupd":
             return self._update(iid, itok, self.confirm(f"Update and restart worker **{arg}**? Running agents keep going in tmux.",
                                                          f"cfm:wupd:{arg}", f"w:{arg}"))
@@ -584,7 +727,8 @@ class ControlPanel:
                                                         "cfm:hupd", "hub"))
         if action == "hclean":
             n = self.cleanup_artifacts() if self.cleanup_artifacts else 0
-            return self._update(iid, itok, self.hub_view(f"🧹 Removed {n} artifact folder(s) older than {self.hub.cfg.artifact_ttl_days} days."))
+            return self._update(iid, itok, self.hub_view(f"🧹 Removed {n} artifact folder(s): older than {self.hub.cfg.artifact_ttl_days} days, "
+                                                     f"or the oldest beyond {self.hub.cfg.artifact_total_mb} MiB in all."))
         if action == "cfm":
             what, _, rest = arg.partition(":")
             if what == "tclear":
@@ -597,12 +741,14 @@ class ControlPanel:
                 return self._slow(iid, itok, ch, mid, rest, "update", f"⬆️ Updating **{rest}**…")
             if what == "hupd":
                 return self._hub_update(iid, itok, ch, mid)
-            if what == "tpush":
-                return self._push(iid, itok, ch, mid, rest)
+            if what in ("tpush", "tpushpr"):
+                return self._push(iid, itok, ch, mid, rest, pr=what == "tpushpr")
         if action == "hcheck":
             self._update(iid, itok, view("🔍 Checking for a hub update…"))
             return self._bg(lambda: self._hub_check(ch, mid))
-        slow = {"wrepos": ("repos", "📁 Reading repos on **{}**…"), "wdoc": ("doctor", "🩺 Checking **{}**…"),
+        slow = {"wadb": ("adb_devices", "📋 Listing devices on **{}**…"), "wwake": ("adb_wake", "☀️ Waking screens on **{}**…"),
+                "wrecon": ("adb_reconnect", "🔌 Reconnecting wireless devices on **{}**…"),
+                "wrepos": ("repos", "📁 Reading repos on **{}**…"), "wdoc": ("doctor", "🩺 Checking **{}**…"),
                 "wclean": ("cleanup", "🧹 Cleaning up on **{}**…"), "wshot": ("screenshot", "📸 Taking a screenshot on **{}**…")}
         if action in slow:
             what, msg = slow[action]
@@ -645,11 +791,16 @@ class ControlPanel:
             time.sleep(1)
         return None
 
-    def _push(self, iid: str, itok: str, ch: str, mid: str, tid: str) -> None:
+    def _push(self, iid: str, itok: str, ch: str, mid: str, tid: str, pr: bool = False) -> None:
         t = self.hub.store.task(tid) or {}
         if not t or not pushable(t):
             return self._update(iid, itok, self.task(tid, "⛔ Nothing to push for this task."))
-        params = {"action": "push", "repo": t["repo"], "branch": t["result"]["branch"]}
+        params: dict[str, Any] = {"action": "push", "repo": t["repo"], "branch": t["result"]["branch"]}
+        if pr:
+            prompt = str((t.get("params") or {}).get("prompt") or "").strip()
+            params.update(pr=True, title=prompt.split("\n")[0][:100] or t["result"]["branch"],
+                          body=(str(t["result"].get("report") or "").strip() or prompt)[:5000]
+                          + f"\n\n---\nTask `{tid}` · {(t.get('params') or {}).get('agent')} on {t.get('worker_id')} · opened by deckhand")
         try:
             pt = self.hub.submit("worker.control", params, self.principal(), worker_id=t["worker_id"], control=True)
         except (NoWorker, PolicyError, PermissionError, ValueError) as e:
@@ -662,8 +813,11 @@ class ControlPanel:
             if not done:
                 note = f"⏳ push `{pt['task_id']}` is still running; press 🔄 later."
             elif res.get("pushed"):
-                note = f"📤 Pushed `{res['branch']}` to `{res.get('remote', 'origin')}`" + \
-                    (f"\n🔗 Open a PR/MR: {res['url']}" if res.get("url") else "")
+                note = f"📤 Pushed `{res['branch']}` to `{res.get('remote', 'origin')}`"
+                if res.get("pr_url"):
+                    note += f"\n🔀 Draft PR: {res['pr_url']}"
+                elif res.get("url"):
+                    note += f"\n🔗 Open a PR/MR: {res['url']}" + (f"\n⚠️ PR not opened: {str(res['pr_error'])[:300]}" if res.get("pr_error") else "")
             else:
                 note = f"❌ Push failed: {str(res.get('error') or done['status'])[:600]}"
             self._edit(ch, mid, self.task(tid, note))
@@ -718,6 +872,16 @@ class ControlPanel:
             return self.worker(wid, f"⬆️ Updated {res['old']} → {res['new']}\n```\n{commits}\n```{tail}")
         if what == "screenshot":
             return self.android(wid)
+        if what.startswith("adb_"):
+            icon = {"device": "🟢", "offline": "⚫", "unauthorized": "🔐"}
+            lines = [f"📱 **Devices · {wid}**"]
+            lines += [f"{icon.get(d['state'], '•')} `{d['id']}`{(' · ' + d['model']) if d.get('model') else ''} · {d['state']}"
+                      f"{' · 📶 wireless' if d.get('wireless') else ''}" for d in res.get("devices") or []] or ["No device connected."]
+            if res.get("avds"):
+                lines.append(f"🧪 AVDs: {', '.join(res['avds'][:10])}")
+            if res.get("done"):
+                lines.append(("☀️ Woke: " if what == "adb_wake" else "🔌 ") + "; ".join(res["done"])[:600])
+            return view("\n".join(lines), rows(button("Again", f"wadb:{wid}", "🔄"), back(f"wand:{wid}")))
         return self.worker(wid)
 
     # ---- hub update ------------------------------------------------------------------------
@@ -766,19 +930,61 @@ class AlertWatch:
 
     def __init__(self, hub: HubState, post: Callable[[str, list[dict[str, Any]] | None], Any],
                  offline_after_s: int = 1800, update_every_s: int = 6 * 3600, off: list[str] | None = None,
-                 repeat_after_s: int = 600, edit: Callable[[str, str, list[dict[str, Any]] | None], Any] | None = None):
+                 repeat_after_s: int = 600, edit: Callable[[str, str, list[dict[str, Any]] | None], Any] | None = None,
+                 quiet: str = ""):
         self.hub = hub
-        self.post = post
+        self._post = post
         self.edit = edit
+        self.quiet = quiet  # "23:00-07:00" in the hub's timezone: alerts wait and come as one message after
         self.off = set(off or [])
         self.repeat_after_s = repeat_after_s
         self.offline_after_s = offline_after_s
         self.update_every_s = update_every_s
 
+    # ---- quiet hours: posts wait, edits go through (they don't notify) -----------------------
+    def in_quiet(self, now: float | None = None) -> bool:
+        if not self.quiet or "-" not in self.quiet:
+            return False
+        try:
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+
+            t = datetime.fromtimestamp(now or time.time(), ZoneInfo(self.hub.cfg.timezone or "UTC"))
+            a, b = (int(x.split(":")[0]) * 60 + int((x.split(":") + ["0"])[1]) for x in self.quiet.split("-", 1))
+        except Exception:
+            return False
+        m = t.hour * 60 + t.minute
+        return a <= m < b if a <= b else (m >= a or m < b)
+
+    def post(self, text: str, comps: list[dict[str, Any]] | None = None) -> Any:
+        if self.in_quiet():
+            st = self.hub.store
+            try:
+                q = json.loads(st.meta_get("quietq", "") or "[]")
+            except ValueError:
+                q = []
+            st.meta_set("quietq", json.dumps((q + [f"{time.strftime('%H:%M')} {text.splitlines()[0][:200]}"])[-30:]))
+            return {}
+        return self._post(text, comps)
+
+    def _quiet_flush(self) -> None:
+        st = self.hub.store
+        if self.in_quiet() or not st.meta_get("quietq", ""):
+            return
+        try:
+            q = json.loads(st.meta_get("quietq", "") or "[]")
+        except ValueError:
+            q = []
+        st.meta_set("quietq", "")
+        if q:
+            self._post("🌙 **During quiet hours**\n" + "\n".join(f"• {x}" for x in q), rows(button("Control panel", "home", "🎛️")))
+
     def worker_alert(self, wid: str, a: dict[str, Any]) -> bool:
         """An alert a worker sent (or the hub derived from its capabilities). Returns True when posted."""
         key = str(a.get("key") or "other")
         if key.split(":")[0] in self.off:
+            return False
+        if float(self.hub.store.meta_get(f"amute:{wid}:{key.split(':')[0]}", "0") or 0) > time.time():
             return False
         if key == "sleep" and not any(t["worker_id"] == wid for t in self.hub.store.active_tasks()):
             return False  # a laptop sleeping is normal; it only matters when it slept through a task
@@ -793,7 +999,8 @@ class AlertWatch:
             return False  # same thing again too soon
         st.meta_set(mk, f"{msg}|{time.time()}")
         text = f"{'⚠️' if a.get('level') == 'warn' else 'ℹ️'} **{wid}** · {msg}"[:1990]
-        comps = rows(button("Worker", f"w:{wid}", "🖥️", PRIMARY), button("Control panel", "home", "🎛️"))
+        comps = rows(button("Worker", f"w:{wid}", "🖥️", PRIMARY), button("Control panel", "home", "🎛️"),
+                     button("Mute 24 h", f"amute:{wid}:{key.split(':')[0]}", "🔕"))
         if key == "version" and self.edit:  # "updating it automatically" → the same message says it's done
             try:
                 um = json.loads(st.meta_get(f"upmsg:{wid}", "") or "{}")
@@ -806,10 +1013,35 @@ class AlertWatch:
                     return True
                 except Exception:
                     pass
+        if key not in ("update", "version") and self._worker_msg(wid, text, comps):
+            return True
         r = self.post(text, comps)
+        mid = str((r or {}).get("id") or "") if isinstance(r, dict) else ""
         if key == "update":
-            mid = str((r or {}).get("id") or "") if isinstance(r, dict) else ""
             st.meta_set(f"upmsg:{wid}", json.dumps({"mid": mid, "at": time.time()}))
+        elif mid:
+            st.meta_set(f"wmsg:{wid}", json.dumps({"mid": mid, "at": time.time(), "lines": [text]}))
+        return True
+
+    WORKER_MSG_S, WORKER_MSG_LINES = 6 * 3600, 8
+
+    def _worker_msg(self, wid: str, text: str, comps: list[dict[str, Any]]) -> bool:
+        """One status message per worker: a new alert within WORKER_MSG_S is added to it (edited) instead of
+        posted on its own. Returns False when there is none to add to."""
+        st = self.hub.store
+        try:
+            w = json.loads(st.meta_get(f"wmsg:{wid}", "") or "{}")
+        except ValueError:
+            w = {}
+        if not self.edit or not w.get("mid") or time.time() - float(w.get("at") or 0) > self.WORKER_MSG_S:
+            return False
+        line = f"{text} · {time.strftime('%H:%M')}"
+        w["lines"] = (list(w.get("lines") or []) + [line])[-self.WORKER_MSG_LINES:]
+        try:
+            self.edit(w["mid"], "\n".join(w["lines"])[-1990:], comps)
+        except Exception:
+            return False
+        st.meta_set(f"wmsg:{wid}", json.dumps(w))
         return True
 
     # ---- Android devices: one message per (worker, device), edited in place ------------------
@@ -895,6 +1127,58 @@ class AlertWatch:
                 st.meta_set(row["key"], json.dumps(d))
                 self._device_show(wid, dev, d, post=False)
 
+    # ---- coordinator: spend and silence ----------------------------------------------------
+    COORD_DOWN_AFTER_S = 600
+
+    def _budget_tick(self) -> list[str]:
+        b = budget(self.hub.store)
+        out = []
+        period = f"{b.get('period', 'month')}:{time.strftime('%Y-%m')}"
+        if b.get("limit_usd") and b.get("spent_usd") is not None:
+            share = float(b["spent_usd"]) / max(float(b["limit_usd"]), 0.01)
+            for mark in (1.0, 0.8):
+                if share >= mark:
+                    if self._once(f"budget{int(mark * 100)}", period):
+                        out.append(f"💸 The coordinator has used **{share * 100:.0f}%** of its budget: ${b['spent_usd']:.2f} of "
+                                   f"${b['limit_usd']:.2f} ({b.get('period', 'month')})."
+                                   + (" It will stop answering when the cap is hit; direct commands keep working." if mark < 1 else
+                                      " It is at the cap: messages wait until you raise it or the period resets."))
+                    break
+        if b.get("credits_left_usd") is not None and float(b["credits_left_usd"]) < 1 and self._once("credits_low", time.strftime("%Y-%m-%d")):
+            out.append(f"💸 Coordinator credits are almost gone: ${float(b['credits_left_usd']):.2f} left.")
+        return out
+
+    def _coordinator_tick(self, now: float) -> None:
+        """One message when the coordinator stops checking in while a message waits for it; edited when it is back."""
+        st = self.hub.store
+        last = float(st.meta_get("coordinator_last_poll", "0") or 0)
+        try:
+            down = json.loads(st.meta_get("coorddown", "") or "{}")
+        except ValueError:
+            down = {}
+        if down and last and now - last < 120:
+            st.meta_set("coorddown", "")
+            text = (f"🧭 The coordinator is back at {time.strftime('%H:%M', time.localtime(last))} after "
+                    f"{_dur_s(last - float(down.get('since') or last))}.")
+            if down.get("mid") and self.edit:
+                try:
+                    return self.edit(down["mid"], text, [])
+                except Exception:
+                    pass
+            self.post(text, None)
+            return
+        if down or not last or now - last < self.COORD_DOWN_AFTER_S:
+            return
+        waiting = [r for r in st.inbox_waiting() if r["source"] == "discord" and now - r["created_at"] > self.COORD_DOWN_AFTER_S]
+        if not waiting:
+            return
+        since = time.strftime("%H:%M", time.localtime(last))
+        r = self.post(f"🧭 The coordinator hasn't checked in since {since}; {len(waiting)} message(s) wait for it. "
+                      "Direct commands still work: `@bot run <repo> <prompt>`, `status`, `control`. Check its machine "
+                      "(service, network, budget).", rows(button("Control panel", "home", "🎛️", PRIMARY)))
+        mid = str((r or {}).get("id") or "") if isinstance(r, dict) else ""
+        st.meta_set("coorddown", json.dumps({"mid": mid, "since": last}))
+
     def _once(self, key: str, value: str) -> bool:
         """True the first time `key` takes `value` (remembered across restarts)."""
         st = self.hub.store
@@ -947,6 +1231,11 @@ class AlertWatch:
             sent.append(f"💾 The hub is low on disk: {du.free / 2**30:.1f} GiB free. Try 🧹 **Clean artifacts**.")
         if "android" not in self.off:
             self._devices_tick(now)
+        if "budget" not in self.off:
+            sent += self._budget_tick()
+        if "coordinator" not in self.off:
+            self._coordinator_tick(now)
+        self._quiet_flush()
         last = float(st.meta_get("alert:update_checked", "0") or 0)
         if "update" not in self.off and now - last > self.update_every_s:
             st.meta_set("alert:update_checked", str(now))

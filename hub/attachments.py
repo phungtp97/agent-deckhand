@@ -100,6 +100,35 @@ def _pdf_text(p: str) -> str:
         return ""
 
 
+def transcribe(p: str) -> str:
+    """Speech to text for a voice note, when whisper.cpp (whisper-cli + a ggml model) and ffmpeg are on the hub.
+    Kept next to the file (<name>.txt) so it runs once."""
+    cache = p + ".txt"
+    if os.path.isfile(cache):
+        with open(cache, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    exe, ff = shutil.which("whisper-cli") or shutil.which("whisper-cpp"), shutil.which("ffmpeg")
+    model = os.path.expanduser(os.environ.get("DECKHAND_WHISPER_MODEL", "~/.local/share/whisper/ggml-base.bin"))
+    if not exe or not ff or not os.path.isfile(model):
+        return ""
+    wav = p + ".wav"
+    try:
+        subprocess.run([ff, "-y", "-loglevel", "error", "-i", p, "-ar", "16000", "-ac", "1", wav], capture_output=True, timeout=120)
+        r = subprocess.run([exe, "-m", model, "-f", wav, "-l", "auto", "-nt", "-np"], capture_output=True, text=True, timeout=600)
+        text = r.stdout.strip()
+    except Exception:
+        return ""
+    finally:
+        try:
+            os.unlink(wav)
+        except OSError:
+            pass
+    if text:
+        with open(cache, "w", encoding="utf-8") as f:
+            f.write(text)
+    return text
+
+
 def content(art_dir: str, att_id: str, url: str) -> list[dict[str, Any]]:
     """MCP content blocks for one saved attachment."""
     p = path_for(art_dir, att_id)
@@ -124,6 +153,13 @@ def content(art_dir: str, att_id: str, url: str) -> list[dict[str, Any]]:
         text = _pdf_text(p)[:MAX_TEXT + 1] or ""
         if not text:
             meta["note"] += " No text could be read from this PDF on the hub (no pdftotext, or a scanned PDF): open the url."
+    elif k == "audio":
+        text = transcribe(p)[:MAX_TEXT + 1]
+        if text:
+            meta["note"] += " Transcribed on the hub (speech to text, may contain mistakes)."
+        else:
+            meta["note"] += (" A voice note: no speech-to-text on the hub (install whisper.cpp's whisper-cli and ffmpeg, "
+                             "and set DECKHAND_WHISPER_MODEL to a ggml model). Ask me to type it.")
     else:
         meta["note"] += " Not readable here: open the url, or pass it to an agent with run(attachments=[id])."
     if len(text) > MAX_TEXT:

@@ -142,8 +142,16 @@ class HubToolbox:
         if action == "push":
             p = params or {}
             repo_dir = os.path.realpath(self.allowlist.resolve_repo_dir(p.get("repo", ""), None))
-            return control.push(repo_dir, str(p.get("branch") or ""), self.extra_secrets)
+            res = control.push(repo_dir, str(p.get("branch") or ""), self.extra_secrets)
+            if res.get("pushed") and p.get("pr"):
+                res.update(control.open_pr(repo_dir, res["branch"], str(p.get("title") or ""), str(p.get("body") or ""),
+                                           self.extra_secrets))
+            return res
 
+        if action == "wol":
+            return send_wol(str((params or {}).get("mac") or ""), str((params or {}).get("broadcast") or "255.255.255.255"))
+        if action in ("adb_devices", "adb_wake", "adb_reconnect"):
+            return _adb_control(action)
         if action == "doctor":
             return control.doctor(self.allowlist, self.logs_dir)
         if action == "repos":
@@ -199,7 +207,7 @@ class HubToolbox:
             cmd = build_agent_command(agent, agents[agent], prompt, model=params.get("model"), mode=mode, stream=agent in STREAMS)
         return {"agent": agent, "repo_dir": repo_dir, "branch": branch, "cmd": cmd, "timeout_s": timeout, "out_dir": out_dir,
                 "mode": mode, "stream": (agent in STREAMS) and not acp, "acp": bool(acp), "perm_base": base,
-                "log": f"{base}.log", "rc": f"{base}.rc"}
+                "log": f"{base}.log", "rc": f"{base}.rc", "base": _git_head(repo_dir)}
 
     def _fetch_inputs(self, tid: str, repo_dir: str, inputs: list[dict[str, Any]]) -> list[str]:
         """Download the files sent with the task from the hub into <repo>/.deckhand/in/<tid>/ (kept out of git)."""
@@ -355,6 +363,8 @@ class HubToolbox:
             if timed_out or (rc is None and not (self.detaching and tmux)):
                 _stop(tmux, session, env, proc, keep_shell=False)
         diff_stat, git_status = await _to_thread(_git_summary, spec["repo_dir"], self.extra_secrets)
+        if spec.get("base") and spec.get("out_dir"):
+            diff_stat = await _to_thread(_write_diff, spec["repo_dir"], spec["base"], spec["out_dir"], self.extra_secrets) or diff_stat
         from worker.watch import auth_problem
 
         auth = "" if (not timed_out and rc == 0) else auth_problem("\n".join(tail))
@@ -370,6 +380,7 @@ class HubToolbox:
             "acp": bool(spec.get("acp")),
             "agent": spec["agent"],
             "branch": spec["branch"],
+            "base": spec.get("base") or "",
             "exit_code": -1 if timed_out else rc,
             "timed_out": timed_out,
             "duration_s": round(time.monotonic() - t0, 1),
@@ -386,7 +397,7 @@ class HubToolbox:
 
     def _save_spec(self, tid: str, spec: dict[str, Any]) -> None:
         keep = {k: spec.get(k) for k in ("agent", "repo_dir", "branch", "timeout_s", "out_dir", "mode", "log", "rc", "started_at",
-                                         "acp", "perm_base")}
+                                         "acp", "perm_base", "base")}
         tmp = self._spec_path(tid) + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(keep, f)
@@ -643,6 +654,102 @@ def _stop(tmux: str | None, session: str, env: dict[str, str], proc, keep_shell:
             proc.wait(timeout=5)
         except Exception:
             proc.kill()
+
+
+def send_wol(mac: str, broadcast: str = "255.255.255.255") -> dict[str, Any]:
+    """Wake-on-LAN magic packet (6×FF then the MAC 16 times) to the LAN broadcast, ports 9 and 7."""
+    import ipaddress
+    import socket
+
+    hexmac = mac.lower().replace(":", "").replace("-", "")
+    if not re.fullmatch(r"[0-9a-f]{12}", hexmac):
+        return {"error": f"not a MAC address: {mac!r}"}
+    try:
+        bc = ipaddress.IPv4Address(broadcast)
+    except ValueError:
+        return {"error": f"not an IPv4 broadcast address: {broadcast!r}"}
+    if not (bc.is_private or str(bc) == "255.255.255.255"):
+        return {"error": "Wake-on-LAN only goes to a private network"}
+    pkt = b"\xff" * 6 + bytes.fromhex(hexmac) * 16
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for port in (9, 7):
+            s.sendto(pkt, (str(bc), port))
+    return {"sent": True, "mac": mac, "broadcast": str(bc)}
+
+
+def _adb_control(action: str) -> dict[str, Any]:
+    """Android panel: list devices (model, state, wireless or not), wake their screens, reconnect wireless ones."""
+    from worker.android import list_android_devices
+    from worker.watch import is_wireless
+
+    info = list_android_devices()
+    adb = info.get("adb")
+    if not adb:
+        return {"error": "adb not found (Android SDK platform-tools)"}
+    devs = info.get("devices") or []
+    done: list[str] = []
+    if action == "adb_wake":
+        for d in devs:
+            if d["state"] == "device":
+                subprocess.run([adb, "-s", d["id"], "shell", "input", "keyevent", "KEYCODE_WAKEUP"], capture_output=True, timeout=10)
+                done.append(d["id"])
+    if action == "adb_reconnect":
+        subprocess.run([adb, "reconnect", "offline"], capture_output=True, timeout=15)
+        mdns = subprocess.run([adb, "mdns", "services"], capture_output=True, text=True, timeout=10).stdout
+        for ln in mdns.splitlines():
+            toks = ln.split()
+            if len(toks) >= 3 and "_adb-tls-connect" in toks[1]:
+                r = subprocess.run([adb, "connect", toks[-1]], capture_output=True, text=True, timeout=10)
+                done.append(f"{toks[0]}: {(r.stdout or r.stderr).strip()[:80]}")
+        devs = list_android_devices().get("devices") or []
+    out = []
+    for d in devs:
+        m = re.search(r"model:(\S+)", d.get("detail") or "")
+        out.append({"id": d["id"], "state": d["state"], "model": m.group(1) if m else "", "wireless": is_wireless(d["id"])})
+    return {"devices": out, "avds": info.get("avds") or [], "done": done}
+
+
+def _git_head(repo_dir: str) -> str:
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+DIFF_MAX_BYTES = 2 * 2**20
+
+
+def _write_diff(repo_dir: str, base: str, out_dir: str, extra_secrets: tuple[str, ...]) -> str:
+    """Everything the agent changed since it started (its commits and what it left uncommitted, new files
+    included) as out/changes.diff, which reaches Discord as a file. Returns the matching --stat."""
+    if not re.fullmatch(r"[0-9a-f]{7,64}", base or "") or not os.path.isdir(out_dir):
+        return ""
+    try:
+        new = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=repo_dir, capture_output=True,
+                             text=True, timeout=10).stdout.split("\n")
+        new = [f for f in new if f and not f.startswith(".deckhand/")]
+        if new:  # intent-to-add so `git diff` shows new files; undone right after
+            subprocess.run(["git", "add", "-N", "--", *new[:500]], cwd=repo_dir, capture_output=True, timeout=10)
+        try:
+            diff = subprocess.run(["git", "diff", base, "--", ".", ":(exclude).deckhand"], cwd=repo_dir, capture_output=True,
+                                  text=True, timeout=20).stdout
+            stat = subprocess.run(["git", "diff", "--stat", base, "--", ".", ":(exclude).deckhand"], cwd=repo_dir,
+                                  capture_output=True, text=True, timeout=20).stdout
+        finally:
+            if new:
+                subprocess.run(["git", "reset", "-q", "--", *new[:500]], cwd=repo_dir, capture_output=True, timeout=10)
+    except Exception:
+        return ""
+    if not diff.strip():
+        return ""
+    data = redact_secrets(diff, extra_secrets).encode("utf-8", "replace")
+    if len(data) > DIFF_MAX_BYTES:
+        data = data[:DIFF_MAX_BYTES] + b"\n... (diff cut at 2 MiB)\n"
+    with open(os.path.join(out_dir, "changes.diff"), "wb") as f:
+        f.write(data)
+    return redact_secrets(stat.strip(), extra_secrets)
 
 
 def _git_summary(repo_dir: str, extra_secrets: tuple[str, ...]) -> tuple[str, str]:

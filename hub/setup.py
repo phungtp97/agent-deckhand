@@ -26,14 +26,16 @@ LINK_TTL_S = 600
 SESSION_TTL_S = 3600
 JOIN_TTL_S = 900
 COOKIE = "dh_setup"
+UI_COOKIE, UI_SESSION_TTL_S = "dh_ui", 30 * 86400  # the read-only dashboard (/ui, /api/state…) stays open a month
 CSRF_HEADER = "X-Deckhand"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POLL_SCRIPT = os.path.join(ROOT, "scripts", "coordinator-poll.py")
 _WID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9._/:@-]{1,200}$")
-# Add Reactions, View Channel, Send Messages, Embed Links, Attach Files, Read Message History: all the hub bot uses.
-DISCORD_PERMISSIONS = 64 | 1024 | 2048 | 16384 | 32768 | 65536
+# Add Reactions, View Channel, Send Messages, Embed Links, Attach Files, Read Message History, Create Public Threads,
+# Send Messages in Threads, Pin Messages: all the hub bot uses.
+DISCORD_PERMISSIONS = 64 | 1024 | 2048 | 16384 | 32768 | 65536 | (1 << 35) | (1 << 38) | (1 << 51)
 
 
 class SetupError(ValueError):
@@ -67,6 +69,22 @@ def make_setup_link(store, cfg: HubConfig, host: str = "") -> dict[str, Any]:
     return {"url": f"http://{host}:{cfg.api_port}/setup?t={code}", "expires_at": exp}
 
 
+def make_ui_link(store, cfg: HubConfig, host: str = "") -> dict[str, Any]:
+    """A one-use link that opens the read-only dashboard on this device for UI_SESSION_TTL_S."""
+    code = "dhu_" + secrets.token_urlsafe(24)
+    exp = store.onetime_add(sha(code), "ui_link", LINK_TTL_S)
+    host = host or tailscale_dns_name().split(".")[0] or cfg.bind
+    return {"url": f"http://{host}:{cfg.api_port}/ui?t={code}", "expires_at": exp}
+
+
+def _cookie(header: str, name: str) -> str:
+    for part in (header or "").split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == name and v:
+            return v
+    return ""
+
+
 class Setup:
     def __init__(self, hub, config_path: str = "", restart: Callable[[], None] | None = None):
         self.hub = hub
@@ -96,6 +114,18 @@ class Setup:
             if k == COOKIE and v and self.store.onetime_valid(sha(v), "setup_session") is not None:
                 return True
         return False
+
+    def open_ui_session(self, link_code: str) -> str | None:
+        if not link_code or self.store.onetime_use(sha(link_code), "ui_link") is None:
+            return None
+        sess = secrets.token_urlsafe(32)
+        self.store.onetime_add(sha(sess), "ui_session", UI_SESSION_TTL_S)
+        return sess
+
+    def ui_ok(self, cookie_header: str) -> bool:
+        """The dashboard and its /api: a dashboard session, or a setup session (setup can do more)."""
+        v = _cookie(cookie_header, UI_COOKIE)
+        return bool(v and self.store.onetime_valid(sha(v), "ui_session") is not None) or self.session_ok(cookie_header)
 
     # ---- state -------------------------------------------------------------------------------
     def dns_name(self) -> str:
@@ -263,6 +293,26 @@ class Setup:
                 "history": [{"version": x.get("version"), "until": x.get("until"), "additions_chars": len(x.get("additions") or ""),
                              "replaced": bool(x.get("replace"))} for x in brief.history(self.store)]}
 
+    def coordinator_test(self, body: dict[str, Any]) -> dict[str, Any]:
+        """🧪 end to end: a message goes into the inbox like a Discord one; the page watches it get taken and answered."""
+        if body.get("op") == "send":
+            iid = self.store.inbox_add("setup", "Test from the hub's setup page: answer with one short line saying you are ready "
+                                                "(no tools needed).", author_name="setup page")
+            return {"inbox_id": iid}
+        row = self.store.inbox_get(int(body.get("inbox_id") or 0))
+        if not row or row["source"] != "setup":
+            raise SetupError("unknown test message")
+        out: dict[str, Any] = {"claimed": bool(row.get("claimed_at")), "replied": bool(row.get("replied_at"))}
+        if row.get("replied_at"):
+            out["seconds"] = round(float(row["replied_at"]) - float(row["created_at"]))
+            ev = self.store.q("SELECT body FROM events WHERE type IN ('reply','ack') ORDER BY id DESC LIMIT 20")
+            for e in ev:
+                b = e["body"] if isinstance(e["body"], dict) else {}
+                if b.get("inbox_id") == row["id"]:
+                    out["reply"] = str(b.get("text") or b.get("emoji") or "")[:200]
+                    break
+        return out
+
     def remove_token(self, name: str) -> dict[str, Any]:
         self._save(lambda c: setattr(c, "tokens", [t for t in c.tokens if t.get("name") != name]))
         return {"removed": name}
@@ -351,7 +401,7 @@ class Setup:
 
 
 def invite_url(app_id: str) -> str:
-    return f"https://discord.com/oauth2/authorize?client_id={app_id}&scope=bot&permissions={DISCORD_PERMISSIONS}"
+    return f"https://discord.com/oauth2/authorize?client_id={app_id}&scope=bot+applications.commands&permissions={DISCORD_PERMISSIONS}"
 
 
 def _raw_github(path: str) -> str:

@@ -117,10 +117,12 @@ class HubConfig:
     sync_wait_s: float = 30.0         # MCP tool calls wait this long before returning a task_id (Muse: 45 s limit)
     artifact_ttl_days: int = 14
     artifact_max_mb: int = 300
+    artifact_total_mb: int = 3000     # when artifacts take more than this, the oldest folders go first (0 = no cap)
     allow_test_kinds: bool = False
     auto_update_workers: bool = True  # a worker on the hub's branch but another commit is told to update when it connects
     timezone: str = "UTC"             # cron schedules are written in this timezone, e.g. Asia/Ho_Chi_Minh
     allow_shared_secret: bool = True  # workers without their own key (from `deckhand join`) may use worker.secret
+    limits: dict[str, Any] = field(default_factory=dict)  # {runs_per_hour: 20} for coordinator tokens (Discord users are not limited)
 
     @classmethod
     def load(cls, path: str = DEFAULT_CONFIG_PATH) -> "HubConfig":

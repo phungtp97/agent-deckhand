@@ -153,6 +153,27 @@ def compare_url(remote: str, branch: str) -> str:
     return ""
 
 
+def open_pr(repo_dir: str, branch: str, title: str, body: str, extra_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+    """A draft pull request for a pushed branch, with the GitHub CLI when it is installed and signed in here."""
+    import shutil
+
+    from worker.guards import redact_secrets
+
+    if not shutil.which("gh"):
+        return {"pr_error": "the GitHub CLI (gh) is not installed on this worker"}
+    try:
+        r = subprocess.run(["gh", "pr", "create", "--draft", "--head", branch, "--title", title[:120] or branch,
+                            "--body", body[:6000] or "Opened by deckhand."], cwd=repo_dir, capture_output=True, text=True,
+                           timeout=60, stdin=subprocess.DEVNULL, env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"pr_error": type(e).__name__}
+    out = redact_secrets(f"{r.stdout}\n{r.stderr}".strip(), extra_secrets)
+    if r.returncode != 0:
+        return {"pr_error": out[-500:]}
+    urls = [ln for ln in out.split() if ln.startswith("https://")]
+    return {"pr_url": urls[-1] if urls else out[-200:]}
+
+
 def push(repo_dir: str, branch: str, extra_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
     """Push a task branch to origin. Never a protected branch; never --force."""
     from worker.guards import is_protected_branch, redact_secrets

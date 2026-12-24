@@ -71,6 +71,24 @@ def _resolve_connect_targets(url: str) -> list[str | None]:
     return ips if ips else [None]
 
 
+
+def lan_interfaces() -> list[dict[str, str]]:
+    """This machine's LAN interfaces (MAC, IPv4, netmask) so another worker on the same network can wake it (Wake-on-LAN)."""
+    import socket
+
+    out = []
+    try:
+        for name, addrs in psutil.net_if_addrs().items():
+            if name.startswith(("lo", "utun", "tailscale", "awdl", "llw", "bridge", "docker", "veth", "gif", "stf", "anpi", "ap")):
+                continue
+            mac = next((a.address for a in addrs if a.family == psutil.AF_LINK), "")
+            v4 = next((a for a in addrs if a.family == socket.AF_INET), None)
+            if mac and v4 and not v4.address.startswith(("100.", "169.254.")) and mac != "00:00:00:00:00:00":
+                out.append({"if": name, "mac": mac.lower().replace("-", ":"), "ip": v4.address, "netmask": v4.netmask or "255.255.255.0"})
+    except Exception:
+        pass
+    return out[:4]
+
 class McpStdio:
     """Local MCP server (mcp/server.py) driven over stdio. Calls are serialized."""
 
@@ -323,6 +341,7 @@ class Worker:
                 "discord_plugin_enabled": self.mode == "standalone",
             },
             "resources": self.resources(),
+            "lan": lan_interfaces(),
             **self._hub_caps(),
         }
 
