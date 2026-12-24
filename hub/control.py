@@ -534,6 +534,11 @@ class ControlPanel:
             self.hub.set_drained(arg, action == "wdrain")
             note = "⏸️ Paused: no new tasks go to this worker; running ones continue." if action == "wdrain" else "▶️ Resumed: it takes new tasks again."
             return self._update(iid, itok, self.worker(arg, note))
+        if action == "dmute":
+            wid, _, dev = arg.partition(":")
+            self.hub.store.meta_set(f"devmute:{wid}:{dev}", "1")
+            return self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, {
+                "content": f"🔕 No more messages about `{dev}` on {wid}.", "flags": EPHEMERAL, "allowed_mentions": {"parse": []}})
         if action == "hsetup":
             return self.rest.respond_interaction(iid, itok, CHANNEL_MESSAGE, self.setup_link())
         if action == "tlog":
@@ -777,6 +782,8 @@ class AlertWatch:
             return False
         if key == "sleep" and not any(t["worker_id"] == wid for t in self.hub.store.active_tasks()):
             return False  # a laptop sleeping is normal; it only matters when it slept through a task
+        if key == "android":
+            return self._device(wid, a)
         msg = str(a.get("message") or "")
         st = self.hub.store
         mk = f"alertmsg:{wid}:{key}"
@@ -804,6 +811,89 @@ class AlertWatch:
             mid = str((r or {}).get("id") or "") if isinstance(r, dict) else ""
             st.meta_set(f"upmsg:{wid}", json.dumps({"mid": mid, "at": time.time()}))
         return True
+
+    # ---- Android devices: one message per (worker, device), edited in place ------------------
+    DEVICE_OFF_AFTER_S, FLAP_WINDOW_S = 300, 7200
+
+    def _device(self, wid: str, a: dict[str, Any]) -> bool:
+        """A device connecting or disconnecting. A disconnect is only reported after DEVICE_OFF_AFTER_S, so a
+        flapping wireless adb link edits one message ("reconnected, dropped 6× in 2 h") instead of posting each time."""
+        import re as _re
+
+        dev = str(a.get("device") or "")
+        if not dev:
+            m = _re.search(r"`([^`]+)`", str(a.get("message") or ""))
+            dev = m.group(1) if m else ""
+        on = a.get("state") == "on" if a.get("state") else "disconnected" not in str(a.get("message") or "")
+        if not dev:
+            return False
+        st, now = self.hub.store, time.time()
+        k = f"dev:{wid}:{dev}"
+        try:
+            d = json.loads(st.meta_get(k, "") or "{}")
+        except ValueError:
+            d = {}
+        d["flaps"] = [t for t in d.get("flaps") or [] if now - t < self.FLAP_WINDOW_S]
+        if not on:
+            if d.get("state") != "off" and not d.get("pending_off"):
+                d["pending_off"] = now  # reported by tick() if it stays away
+            st.meta_set(k, json.dumps(d))
+            return False
+        was_pending, was_off = d.pop("pending_off", None), d.get("state") == "off"
+        if was_pending:
+            d["flaps"].append(now)
+        d["state"] = "on"
+        if was_off:
+            d["since"] = now
+        d.setdefault("since", now)
+        st.meta_set(k, json.dumps(d))
+        if was_pending and d.get("mid"):
+            return self._device_show(wid, dev, d, post=False)  # a short drop: refresh the message quietly
+        return self._device_show(wid, dev, d, post=not d.get("mid") or was_off)
+
+    def _device_show(self, wid: str, dev: str, d: dict[str, Any], post: bool) -> bool:
+        st = self.hub.store
+        if st.meta_get(f"devmute:{wid}:{dev}", ""):
+            return False
+        at = time.strftime("%H:%M", time.localtime(float(d.get("since") or time.time())))
+        flaps = len(d.get("flaps") or [])
+        if d.get("state") == "off":
+            text = f"📴 **{wid}** · Android `{dev}` disconnected since {at}"
+        else:
+            text = f"📱 **{wid}** · Android `{dev}` connected since {at}"
+        if flaps:
+            text += f" · dropped {flaps}× in the last {self.FLAP_WINDOW_S // 3600} h (wireless adb? keep the phone awake)"
+        comps = rows(button("Worker", f"w:{wid}", "🖥️", PRIMARY), button("Mute this device", f"dmute:{wid}:{dev}", "🔕"))
+        if d.get("mid") and self.edit and not post:
+            try:
+                self.edit(d["mid"], text, comps)
+                return True
+            except Exception:
+                pass
+        r = self.post(text, comps)
+        mid = str((r or {}).get("id") or "") if isinstance(r, dict) else ""
+        if mid:
+            if d.get("mid") and d["mid"] != mid and self.edit:
+                try:  # the older message is superseded: leave a one-line pointer instead of stale state
+                    self.edit(d["mid"], f"📱 **{wid}** · Android `{dev}`: newer status below.", [])
+                except Exception:
+                    pass
+            d["mid"] = mid
+            st.meta_set(f"dev:{wid}:{dev}", json.dumps(d))
+        return True
+
+    def _devices_tick(self, now: float) -> None:
+        st = self.hub.store
+        for row in st.q("SELECT key, value FROM meta WHERE key LIKE 'dev:%'"):
+            try:
+                d = json.loads(row["value"] or "{}")
+            except ValueError:
+                continue
+            if d.get("pending_off") and now - float(d["pending_off"]) >= self.DEVICE_OFF_AFTER_S:
+                _, wid, dev = row["key"].split(":", 2)
+                d["since"], d["state"] = d.pop("pending_off"), "off"
+                st.meta_set(row["key"], json.dumps(d))
+                self._device_show(wid, dev, d, post=False)
 
     def _once(self, key: str, value: str) -> bool:
         """True the first time `key` takes `value` (remembered across restarts)."""
@@ -855,6 +945,8 @@ class AlertWatch:
         du = shutil.disk_usage(self.hub.cfg.data_dir)
         if "disk" not in self.off and (du.free < 2 * 2**30 or du.free / max(du.total, 1) < 0.1) and self._once("hubdisk", time.strftime("%Y-%m-%d")):
             sent.append(f"💾 The hub is low on disk: {du.free / 2**30:.1f} GiB free. Try 🧹 **Clean artifacts**.")
+        if "android" not in self.off:
+            self._devices_tick(now)
         last = float(st.meta_get("alert:update_checked", "0") or 0)
         if "update" not in self.off and now - last > self.update_every_s:
             st.meta_set("alert:update_checked", str(now))

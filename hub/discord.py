@@ -21,6 +21,7 @@ import threading
 import time
 from typing import Any
 
+from hub.attachments import save_discord
 from hub.control import PRIMARY, AlertWatch, ControlPanel, button, rows, task_components, view
 from hub.core import HubState, NoWorker, PolicyError
 from hub.mcp import Notifier
@@ -114,8 +115,12 @@ def _cells(line: str) -> list[str]:
     return [re.sub(r"\*\*|__|`", "", c).strip() for c in s.split("|")]
 
 
+TABLE_MAX_W = 34  # characters a code block shows on a phone before it wraps
+
+
 def discord_tables(text: str) -> str:
-    """Discord shows Markdown tables as raw pipes: turn each one into an aligned block in a code fence."""
+    """Discord shows Markdown tables as raw pipes. A narrow table becomes an aligned block in a code fence;
+    a wider one becomes a list, one line per row ("• **first cell** · header: cell · …"), which reads well on a phone."""
     lines, out, i, fence = text.split("\n"), [], 0, False
     while i < len(lines):
         ln = lines[i]
@@ -131,8 +136,14 @@ def discord_tables(text: str) -> str:
             width = max(len(r) for r in rows)
             rows = [r + [""] * (width - len(r)) for r in rows]
             w = [max(len(r[k]) for r in rows) for k in range(width)]
-            fmt = lambda r: "  ".join(c.ljust(w[k]) for k, c in enumerate(r)).rstrip()  # noqa: E731
-            out += ["```", fmt(rows[0]), "  ".join("-" * x for x in w), *[fmt(r) for r in rows[1:]], "```"]
+            if sum(w) + 2 * (width - 1) <= TABLE_MAX_W:
+                fmt = lambda r: "  ".join(c.ljust(w[k]) for k, c in enumerate(r)).rstrip()  # noqa: E731
+                out += ["```", fmt(rows[0]), "  ".join("-" * x for x in w), *[fmt(r) for r in rows[1:]], "```"]
+            else:  # too wide for a phone, where a code block wraps and the columns fall apart: one card per row
+                head = rows[0]
+                for r in rows[1:]:
+                    rest = [f"{head[k]}: {c}" if head[k] else c for k, c in enumerate(r[1:], 1) if c]
+                    out.append(f"• **{r[0]}**" + (" · " + " · ".join(rest) if rest else ""))
             i = j
             continue
         out.append(ln)
@@ -432,9 +443,13 @@ class DiscordHubBot(Notifier):
         if cmd == "update":
             return self._update(c["arg"].lower() == "check", ch, mid)
         # coordinator inbox
+        files = []
+        if msg.get("attachments"):  # saved on the hub so the coordinator can look at them (attachment_get)
+            files = save_discord(os.path.join(self.hub.cfg.data_dir, "artifacts"), mid, msg["attachments"])
         iid = self.hub.store.inbox_add("discord", c["text"], channel_id=ch, message_id=mid, author_id=str(author.get("id", "")),
                                        author_name=str(author.get("global_name") or author.get("username") or ""),
-                                       reply_to=_reply_to(msg.get("referenced_message"), self.me))
+                                       reply_to=_reply_to(msg.get("referenced_message"), self.me),
+                                       attachments=json.dumps(files) if files else "")
         last = float(self.hub.store.meta_get("coordinator_last_poll", "0") or 0)
         note = ""
         if not last:

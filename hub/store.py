@@ -145,6 +145,8 @@ class Store:
             icols = {r["name"] for r in self.db.execute("PRAGMA table_info(inbox)").fetchall()}
             if "reply_to" not in icols:  # the Discord message a user replied to (JSON), for the coordinator's context
                 self.db.execute("ALTER TABLE inbox ADD COLUMN reply_to TEXT NOT NULL DEFAULT ''")
+            if "attachments" not in icols:  # files sent with the message, saved by the hub (JSON list)
+                self.db.execute("ALTER TABLE inbox ADD COLUMN attachments TEXT NOT NULL DEFAULT ''")
 
     # ---- low level ---------------------------------------------------------------------------
     def q(self, sql: str, args: Iterable[Any] = ()) -> list[dict[str, Any]]:

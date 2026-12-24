@@ -205,6 +205,7 @@ class Worker:
             worker_id, state_dir, allowlist_from_env(allow_repos, repos_root), (*self.extra_secrets, secret)
         )
         self.api_base = hub_api_base(url)
+        self.toolbox.api_base = self.api_base  # files the user sent with a task are fetched from the hub
         self._save()
 
     def _save(self):
@@ -557,7 +558,25 @@ class Worker:
         out["latency_ms"] = round((time.monotonic() - t0) * 1000, 1)
         await self._send(out)
 
+    def _awake(self) -> None:
+        """Keep a Mac from sleeping while it has tasks (caffeinate -i: idle sleep only; the lid and the
+        user's own sleep still win). Started with the first task, stopped when the last one ends."""
+        if sys.platform != "darwin" or os.environ.get("DECKHAND_NO_CAFFEINATE") == "1":
+            return
+        proc = getattr(self, "_caffeinate", None)
+        busy = bool(self.tasks)
+        if busy and (proc is None or proc.poll() is not None):
+            try:
+                self._caffeinate = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())],
+                                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                self._caffeinate = None
+        elif not busy and proc is not None and proc.poll() is None:
+            proc.terminate()
+            self._caffeinate = None
+
     async def _run_task(self, tid: str, kind: str, params: dict, adopt: bool = False):
+        self._awake()
         if not adopt:
             await self.emit("task.started", task_id=tid, kind=kind)
         status, result = "succeeded", None
@@ -711,6 +730,7 @@ class Worker:
             status = "failed"
             result = {"error": redact_secrets(f"{type(e).__name__}: {e}", self.extra_secrets)}
         self.tasks.pop(tid, None)
+        self._awake()
         self.finished[tid] = status
         await self.emit("task.result", task_id=tid, status=status, result=result)
         if kind == "worker.control" and isinstance(result, dict) and result.get("restart"):

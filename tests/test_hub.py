@@ -290,7 +290,8 @@ class FakeRest:
 
 class BotUnit(unittest.TestCase):
     def setUp(self):
-        self.cfg = cfg_for(tempfile.mkdtemp(), sensitive_repos=["work-repo"])
+        self.tmp = tempfile.mkdtemp()
+        self.cfg = cfg_for(self.tmp, sensitive_repos=["work-repo"])
         self.state = HubState(self.cfg, Store(":memory:"), SECRET)
         self.rest = FakeRest()
         self.bot = DiscordHubBot(self.state, self.rest, "C1", ["U1"], nudge_after_s=600)
@@ -330,12 +331,82 @@ class BotUnit(unittest.TestCase):
         self.assertFalse(any(t["task_id"] in c for c in cids), cids)  # its Approve/Deny message is the only one
         self.assertTrue(any(":w:w1" in c for c in cids), cids)
 
+    def test_attachments_reach_the_coordinator(self):
+        import base64
+        from hub import attachments
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+
+        def fake_fetch(url, dest, limit):
+            data = png if url.endswith(".png") else b"line 1\nError: boom\n"
+            with open(dest, "wb") as f:
+                f.write(data)
+            return len(data)
+        orig = attachments._download
+        attachments.save_discord.__defaults__ = (fake_fetch,)
+        try:
+            out = self.bot.handle_message({**self.msg("bữa tui thử 3 lần fail vì lỗi này"), "id": "M77", "attachments": [
+                {"filename": "shot.png", "content_type": "image/png", "size": len(png), "url": "https://cdn/x/shot.png"},
+                {"filename": "../../etc/passwd log.txt", "content_type": "text/plain", "size": 20, "url": "https://cdn/x/log.txt"},
+                {"filename": "huge.mp4", "content_type": "video/mp4", "size": 900 * 2**20, "url": "https://cdn/x/huge.mp4"}]})
+        finally:
+            attachments.save_discord.__defaults__ = (orig,)
+        self.assertEqual(out["__react"], "🔜")
+        m = HubMcp(self.state, self.bot)
+        msg = json.loads(m.call("inbox_next", {}, ALL)["content"][0]["text"])
+        files = {f["name"]: f for f in msg["attachments"]}
+        self.assertEqual(set(files), {"shot.png", "etc_passwd_log.txt", "huge.mp4"})
+        self.assertIn("error", files["huge.mp4"])
+        self.assertTrue(files["shot.png"]["url"].endswith("/artifacts/in-M77/shot.png"))
+        img = m.call("attachment_get", {"id": files["shot.png"]["id"]}, ALL)
+        self.assertEqual(img["content"][1]["type"], "image")
+        self.assertEqual(base64.b64decode(img["content"][1]["data"]), png)
+        txt = m.call("attachment_get", {"id": files["etc_passwd_log.txt"]["id"]}, ALL)
+        self.assertIn("Error: boom", txt["content"][1]["text"])
+        self.assertTrue(m.call("attachment_get", {"id": "in-M77/../../hub.json"}, ALL)["isError"])
+        self.assertTrue(m.call("attachment_get", {"id": "t-1/report.md"}, ALL)["isError"])  # only files sent to the bot
+
+    def test_run_passes_attachments_and_the_worker_fetches_them(self):
+        import functools
+        import http.server
+        import threading as th
+        from worker.hubtasks import HubToolbox
+        from worker.executor import RepoAllowlist
+        art = os.path.join(self.tmp, "artifacts", "in-M9")
+        os.makedirs(art)
+        with open(os.path.join(art, "bug.png"), "wb") as f:
+            f.write(b"PNGDATA")
+        online(self.state, "w1")
+        m = HubMcp(self.state, self.bot)
+        r = json.loads(m.call("run", {"repo": "demo", "prompt": "fix", "attachments": ["in-M9/bug.png"]}, ALL)["content"][0]["text"])
+        params = self.state.store.task(r["task_id"])["params"]
+        params = json.loads(params) if isinstance(params, str) else params
+        self.assertEqual(params["inputs"], [{"path": "artifacts/in-M9/bug.png", "name": "bug.png"}])
+        self.assertTrue(m.call("run", {"repo": "demo", "prompt": "x", "attachments": ["in-M9/nope.png"]}, ALL)["isError"])
+        # the worker side: download into .deckhand/in/<tid>/
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(http.server.SimpleHTTPRequestHandler, directory=self.tmp))
+        th.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            repo = os.path.join(self.tmp, "repo")
+            os.makedirs(repo)
+            tb = HubToolbox("w1", os.path.join(self.tmp, "state"), RepoAllowlist([repo]))
+            tb.api_base = f"http://127.0.0.1:{srv.server_port}"
+            got = tb._fetch_inputs("t-1", repo, params["inputs"] + [{"path": "../hub.json", "name": "x"}, {"path": "artifacts/in-M9/bug.png", "name": ".bashrc"}])
+            self.assertEqual(got, ["bug.png"])
+            with open(os.path.join(repo, ".deckhand", "in", "t-1", "bug.png"), "rb") as f:
+                self.assertEqual(f.read(), b"PNGDATA")
+        finally:
+            srv.shutdown()
+
     def test_markdown_tables_become_aligned_text(self):
         from hub.discord import discord_tables
         md = "Tasks:\n| id | repo |\n|---|:---:|\n| **t-1** | todo-app |\n| `t-22` | sb |\nDone."
         self.assertEqual(discord_tables(md), "Tasks:\n```\nid    repo\n----  --------\nt-1   todo-app\nt-22  sb\n```\nDone.")
         kept = "```\n| a | b |\n|---|---|\n```\nx | y"  # already in a code block, or no separator row
         self.assertEqual(discord_tables(kept), kept)
+        wide = ("| Mức dùng | Tokens/tháng | Chi phí ước tính |\n|---|---|---|\n"
+                "| Nhẹ (~20 lượt tin/ngày) | ~10M | ~$0.4 |\n| Vừa | | ~$0.8 |")
+        self.assertEqual(discord_tables(wide), "• **Nhẹ (~20 lượt tin/ngày)** · Tokens/tháng: ~10M · Chi phí ước tính: ~$0.4\n"
+                                               "• **Vừa** · Chi phí ước tính: ~$0.8")
         online(self.state, "w1")
         HubMcp(self.state, self.bot).call("reply", {"text": md}, ALL)
         self.assertIn("```\nid    repo", self.rest.sent[-1][1]["content"])
@@ -1470,7 +1541,7 @@ class WatchUnit(unittest.TestCase):
         st = HubState(cfg_for(self.tmp), Store(":memory:"), SECRET)
         posted = []
         aw = AlertWatch(st, lambda text, comps: posted.append(text), off=["battery"])
-        a = {"key": "android", "level": "info", "message": "📱 connected"}
+        a = {"key": "adb_unauth", "level": "warn", "message": "📱 `R58` is waiting"}
         self.assertTrue(aw.worker_alert("mac-b", a))
         self.assertFalse(aw.worker_alert("mac-b", a))  # duplicate within 10 min
         self.assertFalse(aw.worker_alert("mac-b", {"key": "battery", "message": "low"}))  # switched off
@@ -1486,6 +1557,46 @@ class WatchUnit(unittest.TestCase):
         st.submit("agent.run", {"repo": "demo", "prompt": "x", "agent": "agy"}, Principal("t"), "mac-b")
         self.assertTrue(aw.worker_alert("mac-b", {"key": "sleep", "message": "😴 asleep for 16 min"}))
         self.assertEqual(len(posted), n + 1)
+
+    def test_android_device_one_message_edited_and_debounced(self):
+        from hub.control import AlertWatch
+        st = HubState(cfg_for(self.tmp), Store(":memory:"), SECRET)
+        posted, edits, n = [], [], [0]
+
+        def post(text, comps):
+            n[0] += 1
+            posted.append(text)
+            return {"id": f"M{n[0]}"}
+        aw = AlertWatch(st, post, edit=lambda mid, text, comps: edits.append((mid, text)), off=["update", "disk", "offline"])
+        dev = "adb-R58M15-iLiuB5._adb-tls-connect._tcp"
+        on = {"key": "android", "level": "info", "message": f"📱 Android device connected: `{dev}`", "device": dev, "state": "on"}
+        off = {**on, "message": f"📴 Android device disconnected: `{dev}`", "state": "off"}
+        self.assertTrue(aw.worker_alert("mac-b", on))
+        self.assertEqual(len(posted), 1)
+        for _ in range(5):  # wireless adb dropping every few minutes
+            self.assertFalse(aw.worker_alert("mac-b", off))
+            aw.tick()
+            aw.worker_alert("mac-b", on)
+        self.assertEqual(len(posted), 1, "short drops never post")
+        self.assertIn("dropped 5×", edits[-1][1])
+        self.assertEqual(edits[-1][0], "M1")
+        # a real disconnect is reported after 5 minutes, in the same message
+        aw.worker_alert("mac-b", off)
+        aw.tick(time.time() + 301)
+        self.assertEqual(len(posted), 1)
+        self.assertIn("disconnected since", edits[-1][1])
+        # coming back after a long absence is news again: a new message, the old one points to it
+        aw.worker_alert("mac-b", on)
+        self.assertEqual(len(posted), 2)
+        self.assertIn("connected since", posted[-1])
+        self.assertIn("newer status below", edits[-1][1])
+        # an old worker without the device field still works (parsed from the message)
+        self.assertTrue(aw.worker_alert("macmini", {"key": "android", "message": "📱 Android device connected: `emulator-5554`"}))
+        # muted: nothing more about that device
+        st.store.meta_set(f"devmute:mac-b:{dev}", "1")
+        aw.worker_alert("mac-b", off)
+        aw.tick(time.time() + 400)
+        self.assertEqual(len(posted), 3)
 
     def test_auto_update_one_message(self):
         from hub.control import AlertWatch

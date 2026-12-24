@@ -102,12 +102,12 @@ class WorkerWatch:
             for d, st in devs.items():
                 was = self.prev_devices.get(d)
                 if st == "device" and was != "device":
-                    out.append(alert("android", "info", f"📱 Android device connected: `{d}`"))
+                    out.append(alert("android", "info", f"📱 Android device connected: `{d}`", device=d, state="on"))
                 if st == "unauthorized" and was != "unauthorized":
                     out.append(alert("adb_unauth", "warn", f"📱 `{d}` is waiting: tap **Allow USB debugging** on the phone"))
             for d, st in self.prev_devices.items():
                 if st == "device" and devs.get(d) != "device":
-                    out.append(alert("android", "info", f"📴 Android device disconnected: `{d}`"))
+                    out.append(alert("android", "info", f"📴 Android device disconnected: `{d}`", device=d, state="off"))
         self.prev_devices = devs
         return out
 
