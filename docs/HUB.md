@@ -138,6 +138,7 @@ One message with buttons, re-rendered in place (⬅️ Back returns). It works w
 - 📋 **Tasks**: 🧹 **Clear failed** hides failed and cancelled tasks from the lists, after a confirmation. Their history stays for digests.
 - 📋 **Tasks** / ⚠️ **Blocked**: open a task, then 📜 **Log** (only you see it), 🛑 **Cancel**, 🔁 **Re-run** or ✅ **Unblock**. Task progress messages carry the same buttons.
 - 🏠 **Hub**: version, uptime, coordinator (last check-in and its spend), disk, artifacts and latency, plus 🔍 **Check update**, ⬆️ **Update hub**, 🧹 **Clean artifacts**, 🛠️ **Setup link** and 📊 **Dashboard**.
+- 🏊 **agent-pool** (also `@bot pool`, `/pool`): buttons to agent-pool's read-only Work and Quota pages. They are served from the Mac that runs agent-pool to your own tailnet devices (`scripts/web-tailnet.sh install` there; your Tailscale login only, never Funnel). Put the URL it prints in hub.json → `discord.agent_pool_url`.
 - 🖥️ **Workers** → 🧩 **What can run where**: agents, Android, Flutter, tmux and repos per worker. An offline worker shows ⏰ **Wake** when another online worker shares its network (Wake-on-LAN, sent by that worker; a Mac needs "Wake for network access").
 - 📱 **Android**: 📸 **Screenshot**, 📋 **Devices** (model, state, wireless), ☀️ **Wake screens**, 🔌 **Reconnect Wi-Fi**. Workers also keep wireless-debugging links busy and reconnect a phone that dropped (`DECKHAND_NO_ADB_KEEPALIVE=1` turns it off).
 - 📦 **Add worker**: the install commands with this hub's name filled in. The secret is never posted.

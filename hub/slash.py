@@ -33,6 +33,7 @@ COMMANDS: list[dict[str, Any]] = [
         {"type": STR, "name": "task", "description": "Task id", "autocomplete": True}]},
     {"name": "control", "description": "The control panel (workers, tasks, hub)"},
     {"name": "setup", "description": "A one-use link to the hub's setup page, shown only to you"},
+    {"name": "pool", "description": "agent-pool's Work and Quota pages (tailnet only)"},
     {"name": "dashboard", "description": "A one-use link to the dashboard (stays signed in 30 days), shown only to you"},
     {"name": "preset", "description": "Start a saved run", "options": [
         {"type": STR, "name": "name", "description": "Preset", "required": True, "autocomplete": True},
@@ -118,6 +119,8 @@ class Slash:
             return self.bot.panel.home()
         if name == "setup":
             return self.bot.panel.setup_link()
+        if name == "pool":
+            return self.bot.panel.pool()
         if name == "dashboard":
             return self.bot.panel.ui_link()
         if name == "status":

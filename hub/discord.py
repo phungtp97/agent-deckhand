@@ -62,7 +62,7 @@ HELP = (
     "`run <repo> [agy|codex|claude] [auto|edits|ask] [30m|2h] <prompt>`: start a coding agent now (default limit 30m)\n"
     "`status [task]` · `cancel <task>` · `workers` · `blocked` · `digest`\n"
     "`update check` · `update`: pull the hub's new code and restart\n"
-    "`setup`: a one-use link to the hub's setup page (tailnet only), shown only to you · `ui`: the dashboard (installable)\n"
+    "`setup`: a one-use link to the hub's setup page (tailnet only), shown only to you · `ui`: the dashboard (installable) · `pool`: agent-pool's Work and Quota\n"
     "`preset save <name> <repo> [agent] <prompt>` · `p <name> [more]` · `preset`: saved runs\n"
     "Slash commands: `/run`, `/status`, `/control`, `/preset`, `/schedule`, `/setup`\n"
     "A reply in a task's thread carries on with that task.\n"
@@ -119,6 +119,8 @@ def parse_command(text: str) -> dict[str, Any]:
         return {"cmd": "setup", "arg": ""}
     if h in ("ui", "dashboard"):
         return {"cmd": "ui", "arg": ""}
+    if h in ("pool", "agent-pool", "agentpool"):
+        return {"cmd": "pool", "arg": ""}
     if h in ("status", "cancel", "workers", "blocked", "digest", "help", "update"):
         return {"cmd": h, "arg": rest.strip()}
     return {"cmd": "inbox", "text": t}
@@ -441,6 +443,8 @@ class DiscordHubBot(Notifier):
         if cmd == "setup":  # the link itself only goes out as an ephemeral answer to the button
             return view("🛠️ Hub setup: press the button for a one-use link that only you can see.",
                         rows(button("Setup link", "hsetup", "🛠️", PRIMARY)))
+        if cmd == "pool":
+            return self.panel.pool()
         if cmd == "ui":
             return view("📊 Dashboard: press the button for a one-use link that only you can see.",
                         rows(button("Dashboard", "hui", "📊", PRIMARY)))

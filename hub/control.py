@@ -74,6 +74,13 @@ def button(label: str, cid: str, emoji: str = "", style: int = SECONDARY, disabl
     return b
 
 
+def link_button(label: str, url: str, emoji: str = "") -> dict[str, Any]:
+    b: dict[str, Any] = {"type": 2, "style": 5, "label": label[:80], "url": url}
+    if emoji:
+        b["emoji"] = {"name": emoji}
+    return b
+
+
 def rows(*buttons: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Pack buttons into action rows of 5 (Discord allows 5 rows)."""
     bs = [b for b in buttons if b]
@@ -518,6 +525,7 @@ class ControlPanel:
         return view(text, rows(
             button("Check update", "hcheck", "🔍"), button("Update hub", "hupd", "⬆️", PRIMARY),
             button("Clean artifacts", "hclean", "🧹"), button("Setup link", "hsetup", "🛠️"), button("Dashboard", "hui", "📊"),
+            button("agent-pool", "pool", "🏊"),
             button("Refresh", "hub", "🔄"), back(),
         ))
 
@@ -529,6 +537,17 @@ class ControlPanel:
         link = make_setup_link(self.hub.store, self.hub.cfg)
         return {"content": f"🛠️ Hub setup: <{link['url']}>\nOne use, valid {LINK_TTL_S // 60} min, opens only on the tailnet. "
                            "Only you can see this message.", "flags": EPHEMERAL, "allowed_mentions": {"parse": []}}
+
+    def pool(self) -> dict[str, Any]:
+        """🏊 agent-pool's read-only web dashboard (Work, Quota), served from the Mac it runs on to your own
+        tailnet devices (`scripts/web-tailnet.sh install` in agent-pool). The URL is `discord.agent_pool_url`."""
+        url = str((self.hub.cfg.discord or {}).get("agent_pool_url") or "").strip()
+        if not url.startswith("https://"):
+            return view("🏊 **agent-pool** isn't linked yet. On the Mac that runs it: `scripts/web-tailnet.sh install`, then put "
+                        "the URL it prints in hub.json → `discord.agent_pool_url`.", rows(back("hub")))
+        base = url.rstrip("/").split("#")[0]
+        return view("🏊 **agent-pool** (tailnet only, your Tailscale login; read-only)",
+                    rows(link_button("Work", base + "/#work", "🧑‍💻"), link_button("Quota", base + "/#quota", "📊")))
 
     def ui_link(self) -> dict[str, Any]:
         """📊 a one-use link to the read-only dashboard (tailnet only), shown only to the clicker; it keeps that
@@ -606,7 +625,7 @@ class ControlPanel:
             "home": lambda: self.home(), "workers": lambda: self.workers(), "w": lambda: self.worker(arg),
             "wand": lambda: self.android(arg), "tasks": lambda: self.tasks(), "t": lambda: self.task(arg),
             "blocked": lambda: self.blocked(), "hub": lambda: self.hub_view(), "install": lambda: self.install(),
-            "matrix": lambda: self.matrix(),
+            "matrix": lambda: self.matrix(), "pool": lambda: self.pool(),
         }
         if action in fast:
             return self._update(iid, itok, fast[action]())

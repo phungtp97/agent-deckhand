@@ -1968,6 +1968,15 @@ class Batch1Unit(unittest.TestCase):
         self.assertIn("error", send_wol("zz:zz"))
         self.assertIn("error", send_wol("aa:bb:cc:dd:ee:ff", "8.8.8.8"))
 
+    def test_agent_pool_link(self):
+        from hub.control import ControlPanel
+        cp = ControlPanel(self.state, FakeRest(), lambda: ALL, lambda: None)
+        self.assertIn("isn't linked", cp.pool()["content"])
+        self.cfg.discord = {"agent_pool_url": "https://mac.tail1.ts.net:8443/"}
+        urls = [c["url"] for row in cp.pool()["components"] for c in row["components"]]
+        self.assertEqual(urls, ["https://mac.tail1.ts.net:8443/#work", "https://mac.tail1.ts.net:8443/#quota"])
+        self.assertEqual(parse_command("pool")["cmd"], "pool")
+
     def test_thread_per_task_reply_continues_and_pinboard(self):
         rest = ThreadRest()
         bot = DiscordHubBot(self.state, rest, "C1", ["U1"])
