@@ -1977,6 +1977,18 @@ class Batch1Unit(unittest.TestCase):
         self.assertEqual(urls, ["https://mac.tail1.ts.net:8443/#work", "https://mac.tail1.ts.net:8443/#quota"])
         self.assertEqual(parse_command("pool")["cmd"], "pool")
 
+    def test_help_lists_commands(self):
+        from hub.discord import HELP
+        for word in ("run <repo>", "preset save", "/run", "/help", "pool", "update", "thread"):
+            self.assertIn(word, HELP)
+        self.assertLessEqual(len(HELP), 1990)
+        rest = FakeRest()
+        bot = DiscordHubBot(self.state, rest, "C1", ["U1"])
+        bot.slash.handle({"id": "I", "token": "T", "type": 2, "channel_id": "C1", "member": {"user": {"id": "U1"}},
+                          "data": {"name": "help"}})
+        self.assertEqual(rest.responses[-1][1]["flags"], 64)
+        self.assertIn("Slash commands", rest.responses[-1][1]["content"])
+
     def test_thread_per_task_reply_continues_and_pinboard(self):
         rest = ThreadRest()
         bot = DiscordHubBot(self.state, rest, "C1", ["U1"])

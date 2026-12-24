@@ -57,16 +57,26 @@ MAX_ATTACH = 10 * 2**20  # Discord's default upload limit
 EDIT_EVERY_S = 3.0
 LIVE_LINES = 8  # agent output lines shown in the progress message while a task runs
 HELP = (
-    "**deckhand hub**\n"
-    "🎛️ `control`: control panel with buttons (workers, repos, doctor, tasks, hub, add worker)\n"
-    "`run <repo> [agy|codex|claude] [auto|edits|ask] [30m|2h] <prompt>`: start a coding agent now (default limit 30m)\n"
-    "`status [task]` · `cancel <task>` · `workers` · `blocked` · `digest`\n"
-    "`update check` · `update`: pull the hub's new code and restart\n"
-    "`setup`: a one-use link to the hub's setup page (tailnet only), shown only to you · `ui`: the dashboard (installable) · `pool`: agent-pool's Work and Quota\n"
-    "`preset save <name> <repo> [agent] <prompt>` · `p <name> [more]` · `preset`: saved runs\n"
-    "Slash commands: `/run`, `/status`, `/control`, `/preset`, `/schedule`, `/setup`\n"
-    "A reply in a task's thread carries on with that task.\n"
-    "Anything else goes to the coordinator, who answers here."
+    "📖 **deckhand bot: commands**  (mention me: `@bot <command>`; in my channel, plain text goes to the coordinator)\n"
+    "\n**🚀 Work**\n"
+    "`run <repo> [agy|codex|claude] [auto|edits|ask] [30m|2h] <prompt>`: start a coding agent now\n"
+    "-# e.g. `run demo codex 1h add a dark mode toggle with a test`. Default: agy, auto, 30m (max 4h)\n"
+    "`status [task]` · `cancel <task>` · `blocked` · `digest`: follow work\n"
+    "Reply in a task's **thread** to carry on with it (files you attach go to the agent)\n"
+    "\n**💾 Presets**\n"
+    "`preset save <name> <repo> [agent] [mode] [30m] <prompt>` · `p <name> [more details]` · `preset` · `preset rm <name>`\n"
+    "\n**🎛️ Panels and links** (only you see the links)\n"
+    "`control`: buttons for workers, tasks, hub, Android, add worker\n"
+    "`workers`: who is online · `pool`: agent-pool Work and Quota · `ui`: dashboard (30-day sign-in) · `setup`: setup page\n"
+    "\n**⬆️ Hub**\n"
+    "`update check` · `update`: pull the hub's new code and restart (workers follow)\n"
+    "\n**⌨️ Slash commands** (type `/` and pick)\n"
+    "`/run` (repo autocomplete, agent, mode, minutes, review_with) · `/status` · `/preset` · `/schedule name cron prompt` · "
+    "`/control` · `/pool` · `/dashboard` · `/setup` · `/help`\n"
+    "\n**💬 Coordinator**\n"
+    "Anything else goes to the coordinator: 🔜 queued, 👀 working, then it answers here. Send screenshots, logs, PDFs "
+    "or voice notes with your message. It can chain steps, ask another agent to review, and remember notes per repo.\n"
+    "\n**🔘 Buttons on tasks**: 📜 Log · 🛑 Cancel · 🔁 Re-run · 🔀 Other agent · 📤 Push (+ draft PR) · 💬 Ask · ✅ Unblock"
 )
 
 
@@ -121,6 +131,8 @@ def parse_command(text: str) -> dict[str, Any]:
         return {"cmd": "ui", "arg": ""}
     if h in ("pool", "agent-pool", "agentpool"):
         return {"cmd": "pool", "arg": ""}
+    if h in ("commands", "?", "h"):
+        return {"cmd": "help", "arg": ""}
     if h in ("status", "cancel", "workers", "blocked", "digest", "help", "update"):
         return {"cmd": h, "arg": rest.strip()}
     return {"cmd": "inbox", "text": t}

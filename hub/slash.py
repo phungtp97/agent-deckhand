@@ -33,6 +33,7 @@ COMMANDS: list[dict[str, Any]] = [
         {"type": STR, "name": "task", "description": "Task id", "autocomplete": True}]},
     {"name": "control", "description": "The control panel (workers, tasks, hub)"},
     {"name": "setup", "description": "A one-use link to the hub's setup page, shown only to you"},
+    {"name": "help", "description": "All commands and how to use them (only you see it)"},
     {"name": "pool", "description": "agent-pool's Work and Quota pages (tailnet only)"},
     {"name": "dashboard", "description": "A one-use link to the dashboard (stays signed in 30 days), shown only to you"},
     {"name": "preset", "description": "Start a saved run", "options": [
@@ -119,6 +120,10 @@ class Slash:
             return self.bot.panel.home()
         if name == "setup":
             return self.bot.panel.setup_link()
+        if name == "help":
+            from hub.discord import HELP
+
+            return eph(HELP)
         if name == "pool":
             return self.bot.panel.pool()
         if name == "dashboard":
